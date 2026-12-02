@@ -27,8 +27,14 @@ DEFAULT_HEADER = (
 # Tags are neutralized before injection: memory content is untrusted (it can
 # come from pasted files, web pages or a previous turn), and an unescaped
 # "</echomind-memory>" would let it close the factual block and smuggle text
-# into the model as instructions.
-_TAG_RE = re.compile(r"<\s*(/?)\s*echomind-memory\b[^>\n]*>", re.IGNORECASE)
+# into the model as instructions. v1.2.22 also neutralizes common control tags
+# (system/assistant/user/tool/developer/instruction); other markup is kept so
+# code snippets are not unnecessarily rewritten.
+_CONTROL_TAGS = {
+    "echomind-memory", "system", "assistant", "user", "tool",
+    "developer", "instruction", "instructions",
+}
+_TAG_RE = re.compile(r"<\s*(/?)\s*([a-zA-Z][\w-]*)\b[^>\n]*>")
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
 _BIDI_RE = re.compile(r"[‪-‮⁦-⁩]")
 _C0_RE = re.compile(r"[\x01-\x08\x0b\x0c\x0e-\x1f\x7f]")
@@ -42,8 +48,13 @@ def _clean(text: Any) -> str:
     text = _ANSI_RE.sub("", text)
     text = _BIDI_RE.sub("", text)
     text = _C0_RE.sub("", text)
-    text = _TAG_RE.sub(lambda m: "[/echomind-memory]" if m.group(1) else
-                       "[echomind-memory]", text)
+    def _neutralize(m):
+        name = m.group(2).lower()
+        if name not in _CONTROL_TAGS:
+            return m.group(0)
+        return f"[/{name}]" if m.group(1) else f"[{name}]"
+
+    text = _TAG_RE.sub(_neutralize, text)
     text = re.sub(r"[ \t\r\f\v]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
     return text.strip()

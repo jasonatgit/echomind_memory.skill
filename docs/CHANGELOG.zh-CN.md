@@ -1,5 +1,35 @@
 # EchoMind 更新日志
 
+## v1.2.22 — 可配置规模上限 + 注入/删除加固 (2026-12-02)
+
+运维加固补丁。无 schema 迁移。测试 194 → 201。
+本版有意改变两个默认值与一个 API 契约，见下方“破坏性/行为变更”。
+
+### 服务端
+
+| 领域 | 改动 |
+|------|------|
+| **镜像上限可配置** | `retrieval.max_items`（默认 **20,000**，旧值 5,000）控制 knowledge/experience/task 的内存镜像；驱逐改为 warning，不再静默 |
+| **启动加载上限可配置** | `storage.load_limit`（默认 **20,000**，旧值 5,000）限制 `load_*` 镜像加载；超出部分仍可由 DB 侧查询 |
+| **内容截断可配置** | `storage.max_content_chars`（默认 **4,000**，旧值 2,000）替换 `store()` 与 `add_research_note()` 的硬编码截断；截断写 debug 日志 |
+| **注入加固** | `context_block` 在自身 `echomind-memory` 之外，新增中和 `system/assistant/user/tool/developer/instruction(s)` 控制标签；普通标记（如 `<div>`）保留 |
+| **删除确认** | `POST /api/memory/delete-user` 要求 `confirm` 与 `user_id` 完全一致；缺失/不匹配返回 400 |
+| **RL 回归覆盖** | B1/B2 已在 v1.2.10 修复（映射 + top-level trust 优先）；本版补 research/context 映射回归断言 |
+| **测试** | 新增配置/上限/截断/控制标签/删除确认测试（194 → 201） |
+
+### 破坏性/行为变更
+
+- `delete-user` 调用方**必须**传 `confirm=<user_id>`；旧客户端会收到 400。
+- 镜像上限/加载上限/内容截断默认值提高；长内容或大规模单进程部署的 RSS/启动/DB 体积可能增加。可通过新配置键恢复 5,000/2,000。
+- 2,000 → 4,000 不是长会话的根治：LongMemEval 单 session 可超 28k 字符，chunking/DB 侧检索在 v1.3。
+
+### 兼容性
+
+- 已对照 Hermes v0.23.3、Claude Code 2.1.331、OpenCode 1.19.6。
+- **迁移：** 无。
+
+---
+
 ## v1.2.21 — Claude Code 与 OpenCode 自动记忆 (2026-11-12)
 
 在现有 MCP 工具面之上，为 Claude Code 与 OpenCode 增加自动召回/落库集成。无 schema 迁移。测试 171 → 194。

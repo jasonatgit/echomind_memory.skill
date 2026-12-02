@@ -108,8 +108,10 @@ class SqliteStore:
     _PRAGMA_RE = re.compile(
         r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*-?[A-Za-z0-9_.\-]+)?$")
 
-    def __init__(self, db_path: str = None, pragmas: List[str] = None):
+    def __init__(self, db_path: str = None, pragmas: List[str] = None,
+                 load_limit: int = None):
         self.db_path = db_path or str(DB_PATH)
+        self._load_limit = int(load_limit or _LOAD_LIMIT)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._lock: Optional[threading.RLock] = None
@@ -391,9 +393,9 @@ class SqliteStore:
     def load_users(self) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT * FROM user_memory ORDER BY last_updated DESC LIMIT ?",
-            (_LOAD_LIMIT,)).fetchall()
-        if len(rows) >= _LOAD_LIMIT:
-            logger.warning("load_users: truncated at LIMIT=%d (more rows in DB)", _LOAD_LIMIT)
+            (self._load_limit,)).fetchall()
+        if len(rows) >= self._load_limit:
+            logger.warning("load_users: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], {} if k in ('preferences', 'habits') else []) if k in ('preferences','habits','history') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
@@ -401,9 +403,9 @@ class SqliteStore:
     def load_tasks(self) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT * FROM task_memory ORDER BY updated_at DESC LIMIT ?",
-            (_LOAD_LIMIT,)).fetchall()
-        if len(rows) >= _LOAD_LIMIT:
-            logger.warning("load_tasks: truncated at LIMIT=%d (more rows in DB)", _LOAD_LIMIT)
+            (self._load_limit,)).fetchall()
+        if len(rows) >= self._load_limit:
+            logger.warning("load_tasks: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], {'steps': [], 'metadata': {}, 'tags': []}[k]) if k in ('steps','metadata','tags') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
@@ -411,9 +413,9 @@ class SqliteStore:
     def load_experiences(self) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT * FROM experience_memory ORDER BY created_at DESC LIMIT ?",
-            (_LOAD_LIMIT,)).fetchall()
-        if len(rows) >= _LOAD_LIMIT:
-            logger.warning("load_experiences: truncated at LIMIT=%d (more rows in DB)", _LOAD_LIMIT)
+            (self._load_limit,)).fetchall()
+        if len(rows) >= self._load_limit:
+            logger.warning("load_experiences: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], [] if k == 'steps_sequence' else []) if k in ('steps_sequence','tags') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
@@ -421,9 +423,9 @@ class SqliteStore:
     def load_contexts(self) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT * FROM context_memory ORDER BY updated_at DESC LIMIT ?",
-            (_LOAD_LIMIT,)).fetchall()
-        if len(rows) >= _LOAD_LIMIT:
-            logger.warning("load_contexts: truncated at LIMIT=%d (more rows in DB)", _LOAD_LIMIT)
+            (self._load_limit,)).fetchall()
+        if len(rows) >= self._load_limit:
+            logger.warning("load_contexts: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], []) if k == 'messages' else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
@@ -431,9 +433,9 @@ class SqliteStore:
     def load_knowledge(self) -> List[Dict]:
         rows = self._conn.execute(
             "SELECT * FROM knowledge_memory ORDER BY updated_at DESC LIMIT ?",
-            (_LOAD_LIMIT,)).fetchall()
-        if len(rows) >= _LOAD_LIMIT:
-            logger.warning("load_knowledge: truncated at LIMIT=%d (more rows in DB)", _LOAD_LIMIT)
+            (self._load_limit,)).fetchall()
+        if len(rows) >= self._load_limit:
+            logger.warning("load_knowledge: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], {'metadata': {}, 'prerequisites': [], 'tags': []}[k]) if k in ('metadata','prerequisites','tags') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 

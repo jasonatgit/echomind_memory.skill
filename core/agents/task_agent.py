@@ -11,20 +11,27 @@ logger = logging.getLogger("MemoryAgent")
 
 
 class TaskMemoryAgent:
-    MAX_ITEMS = 5000  # prevent unbounded dict growth
+    MAX_ITEMS = 5000  # default; overridable per instance (v1.2.22)
+
+    def __init__(self, max_items: int = None):
+        if max_items is not None:
+            self.max_items = int(max_items)
+        self.store: Dict[str, TaskMemory] = {}
 
     def _evict_oldest(self):
-        """LRU eviction: remove oldest 10% when over MAX_ITEMS."""
-        if len(self.store) <= self.MAX_ITEMS:
+        """LRU eviction: remove oldest 10% when over max_items."""
+        limit = getattr(self, "max_items", self.MAX_ITEMS)
+        if len(self.store) <= limit:
             return
-        excess = len(self.store) - int(self.MAX_ITEMS * 0.9)
+        excess = len(self.store) - int(limit * 0.9)
+        logger.warning(
+            "%s eviction: store=%d > max_items=%d; evicting %d oldest",
+            self.__class__.__name__, len(self.store), limit, excess)
         for k in list(self.store.keys())[:excess]:
             del self.store[k]
 
 
     
-    def __init__(self):
-        self.store: Dict[str, TaskMemory] = {}
 
     def create_task(self, user_id: str, task_id: str, title: str,
                      steps: List[Dict], profile: str = "default",

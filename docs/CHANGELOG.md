@@ -1,5 +1,39 @@
 # EchoMind Changelog
 
+## v1.2.22 — Configurable Scale Limits + Injection/Delete Hardening (2026-12-02)
+
+Operational hardening patch. No schema migration. 194 → 201 tests.
+This release intentionally changes two defaults and one API contract; see
+**Breaking/behavioral changes** below.
+
+### Server
+
+| Area | Change |
+|------|--------|
+| **Configurable mirror cap** | `retrieval.max_items` (default **20,000**, legacy 5,000) controls the per-agent in-memory knowledge/experience/task mirrors. Eviction now logs a warning instead of silently dropping rows |
+| **Configurable startup load** | `storage.load_limit` (default **20,000**, legacy 5,000) bounds `load_*` mirror loads; DB-side retrieval remains available for rows beyond the mirror |
+| **Configurable content cap** | `storage.max_content_chars` (default **4,000**, legacy 2,000) replaces the hard-coded knowledge truncation in `store()` and `add_research_note()`; truncation is debug-logged |
+| **Injection hardening** | `context_block` now neutralizes control tags (`system`, `assistant`, `user`, `tool`, `developer`, `instruction(s)`) in addition to its own `echomind-memory` tags. Ordinary markup (e.g. `<div>`) is preserved |
+| **Delete confirmation** | `POST /api/memory/delete-user` now requires `confirm` to exactly equal `user_id`; mismatch/missing returns 400 |
+| **RL regression coverage** | B1/B2 were already fixed (v1.2.10 mapping + top-level trust preference); this release adds a regression assertion for research/context source mapping |
+| **Tests** | Added config/cap/truncation/control-tag/delete-confirm tests (194 → 201) |
+
+### Breaking / behavioral changes
+
+- `delete-user` callers **must** send `confirm=<user_id>`; old clients receive 400.
+- Defaults for mirror cap/load limit/content cap are raised; RSS/startup/DB size can
+  increase for long-content or large single-process deployments. Set the new config
+  keys back to 5,000/2,000 to restore legacy behavior.
+- The 2,000-char limit is not a full long-session fix: LongMemEval sessions can exceed
+  28k chars; chunking/DB-side retrieval is v1.3 work.
+
+### Compatibility
+
+- Verified against Hermes v0.23.3, Claude Code 2.1.331, OpenCode 1.19.6.
+- **Migration:** none.
+
+---
+
 ## v1.2.21 — Automatic Memory for Claude Code & OpenCode (2026-11-12)
 
 Adds automatic recall/store integrations for Claude Code and OpenCode on top of

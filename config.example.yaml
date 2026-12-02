@@ -34,8 +34,15 @@ reflection:
 
 # ── Retrieval ──
 retrieval:
+  # v1.2.22: per-agent in-memory mirror cap (legacy 5,000)
+  max_items: 20000
   experience_limit: 5
   state_scan_limit: 1000
+
+# v1.2.22: startup mirror limit + knowledge content cap (legacy 5,000/2,000)
+storage:
+  load_limit: 20000
+  max_content_chars: 4000
 
 # ── Client integration hooks (Claude Code / OpenCode) ──
 hooks:

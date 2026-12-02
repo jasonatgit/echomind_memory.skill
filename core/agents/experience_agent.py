@@ -12,13 +12,26 @@ logger = logging.getLogger("MemoryAgent")
 
 
 class ExperienceMemoryAgent:
-    MAX_ITEMS = 5000  # prevent unbounded dict growth
+    MAX_ITEMS = 5000  # default; overridable per instance (v1.2.22)
+
+    def __init__(self, max_items: int = None):
+        if max_items is not None:
+            self.max_items = int(max_items)
+        self.store: Dict[str, ExperienceEntry] = {}
+        self._summary_index: Dict[int, str] = {}
+        # Inverted index
+        self._user_index: Dict[str, Set[str]] = {}
+        self._type_index: Dict[str, Set[str]] = {}
 
     def _evict_oldest(self):
-        """LRU eviction: remove oldest 10% when over MAX_ITEMS."""
-        if len(self.store) <= self.MAX_ITEMS:
+        """LRU eviction: remove oldest 10% when over max_items."""
+        limit = getattr(self, "max_items", self.MAX_ITEMS)
+        if len(self.store) <= limit:
             return
-        excess = len(self.store) - int(self.MAX_ITEMS * 0.9)
+        excess = len(self.store) - int(limit * 0.9)
+        logger.warning(
+            "%s eviction: store=%d > max_items=%d; evicting %d oldest",
+            self.__class__.__name__, len(self.store), limit, excess)
         evicted_keys = list(self.store.keys())[:excess]
         for k in evicted_keys:
             entry = self.store.get(k)
@@ -36,12 +49,6 @@ class ExperienceMemoryAgent:
                     ).hexdigest(), 16) % (2**63 - 1), None)
             del self.store[k]
 
-    def __init__(self):
-        self.store: Dict[str, ExperienceEntry] = {}
-        self._summary_index: Dict[int, str] = {}
-        # Inverted index
-        self._user_index: Dict[str, Set[str]] = {}
-        self._type_index: Dict[str, Set[str]] = {}
 
     def _index_entry(self, entry: ExperienceEntry):
         self._user_index.setdefault(entry.user_id, set()).add(entry.id)

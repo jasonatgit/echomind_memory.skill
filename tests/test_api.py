@@ -58,6 +58,14 @@ class TestHealth:
         data = resp.json()
         assert data["storage"] == "sqlite"
 
+    def test_delete_user_requires_confirm(self, client):
+        bad = client.post("/api/memory/delete-user",
+                          json={"memory_type": "user", "user_id": "delete-me", "confirm": "wrong"})
+        assert bad.status_code == 400
+        ok = client.post("/api/memory/delete-user",
+                         json={"memory_type": "user", "user_id": "delete-me", "confirm": "delete-me"})
+        assert ok.status_code == 200
+
 
 class TestApiKey:
     """API key authentication."""

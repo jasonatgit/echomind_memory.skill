@@ -81,15 +81,34 @@ class MainMemoryAgent:
 
     def __init__(self, db_path: str = None, config_manager=None,
                  thread_spawner=None):
-        self.context_agent = ContextMemoryAgent(max_sessions=5)
-        self.task_agent = TaskMemoryAgent()
-        self.user_agent = UserMemoryAgent()
-        self.knowledge_agent = KnowledgeMemoryAgent()
-        self.experience_agent = ExperienceMemoryAgent()
-        self.research_agent = ResearchMemoryAgent()
-
         from .config_manager import get_config_manager
         self.cfg = config_manager or get_config_manager()
+
+        # v1.2.22: cap/truncation/load limits are configurable so scale can be
+        # tuned without code changes. Defaults are intentionally higher than
+        # the legacy 5,000/2,000 constants; see docs/CHANGELOG.
+        try:
+            self._max_items = max(1, int(self.cfg.get(
+                "retrieval", "max_items", default=20000)))
+        except (TypeError, ValueError):
+            self._max_items = 20000
+        try:
+            self._max_content_chars = max(256, int(self.cfg.get(
+                "storage", "max_content_chars", default=4000)))
+        except (TypeError, ValueError):
+            self._max_content_chars = 4000
+        try:
+            self._load_limit = max(1, int(self.cfg.get(
+                "storage", "load_limit", default=20000)))
+        except (TypeError, ValueError):
+            self._load_limit = 20000
+
+        self.context_agent = ContextMemoryAgent(max_sessions=5)
+        self.task_agent = TaskMemoryAgent(max_items=self._max_items)
+        self.user_agent = UserMemoryAgent()
+        self.knowledge_agent = KnowledgeMemoryAgent(max_items=self._max_items)
+        self.experience_agent = ExperienceMemoryAgent(max_items=self._max_items)
+        self.research_agent = ResearchMemoryAgent()
 
         # DB path: explicit argument > config db.path > ~/.echomind/memory.db.
         # db.pragmas from the same config section is applied on connect().
@@ -106,7 +125,8 @@ class MainMemoryAgent:
             cfg_pragmas = None
         self.db = SqliteStore(
             db_path,
-            pragmas=cfg_pragmas if isinstance(cfg_pragmas, list) else None)
+            pragmas=cfg_pragmas if isinstance(cfg_pragmas, list) else None,
+            load_limit=self._load_limit)
 
         # Optional context-propagating thread spawner (Hermes v0.23 passes
         # spawn_context_thread). Core stays framework-agnostic; without one we
@@ -1745,7 +1765,13 @@ class MainMemoryAgent:
                         c = msg.get("content", "")
                         if len(c) > len(best_content):
                             best_content = c
-                knowledge_content = best_content[:2000] if best_content else (experience_summary or "Auto-extracted knowledge")
+                if best_content and len(best_content) > self._max_content_chars:
+                    logger.debug(
+                        "knowledge truncated: %d -> %d chars (storage.max_content_chars)",
+                        len(best_content), self._max_content_chars)
+                knowledge_content = (best_content[:self._max_content_chars]
+                                     if best_content else
+                                     (experience_summary or "Auto-extracted knowledge"))
                 kb_id = None
                 kb_metadata = None
                 existing_kb = None
@@ -2189,8 +2215,8 @@ profile=profile, language=lang, experience_id=exp_id,
         chunk's note_id to preserve the original return contract.
         """
         import uuid
-        # Keep the existing 2000-char truncation, then chunk.
-        content = (content or "")[:2000]
+        # Keep the configured knowledge cap, then chunk.
+        content = (content or "")[:self._max_content_chars]
         chunks = chunk_text(content)
         if not chunks:
             chunks = [content or ""]

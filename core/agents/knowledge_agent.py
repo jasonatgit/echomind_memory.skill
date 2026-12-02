@@ -15,10 +15,22 @@ logger = logging.getLogger("MemoryAgent")
 class KnowledgeMemoryAgent:
     MAX_ITEMS = 5000
 
+    def __init__(self, max_items: int = None):
+        if max_items is not None:
+            self.max_items = int(max_items)
+        self.store: Dict[str, KnowledgeEntry] = {}
+        self._content_index: Dict[int, str] = {}
+        # Inverted index: {user_id → set(entry_ids)}
+        self._user_index: Dict[str, Set[str]] = {}
+
     def _evict_oldest(self):
-        if len(self.store) <= self.MAX_ITEMS:
+        limit = getattr(self, "max_items", self.MAX_ITEMS)
+        if len(self.store) <= limit:
             return
-        excess = len(self.store) - int(self.MAX_ITEMS * 0.9)
+        excess = len(self.store) - int(limit * 0.9)
+        logger.warning(
+            "knowledge eviction: store=%d > max_items=%d; evicting %d oldest",
+            len(self.store), limit, excess)
         for entry_id in list(self.store.keys())[:excess]:
             self._remove_from_index(entry_id)
             entry = self.store.get(entry_id)
@@ -28,12 +40,6 @@ class KnowledgeMemoryAgent:
                 ch = self._tenant_content_hash(self._entry_uid(entry), entry.content)
                 self._content_index.pop(ch, None)
             del self.store[entry_id]
-
-    def __init__(self):
-        self.store: Dict[str, KnowledgeEntry] = {}
-        self._content_index: Dict[int, str] = {}
-        # Inverted index: {user_id → set(entry_ids)}
-        self._user_index: Dict[str, Set[str]] = {}
 
     def _entry_uid(self, entry: KnowledgeEntry) -> str:
         return entry.user_id if entry.user_id else entry.metadata.get("user_id", "default")

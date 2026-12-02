@@ -141,12 +141,21 @@ FALLBACK_CONFIG = {
         # _SCORE_FAILED_MULT branch unreachable; <=0.5 includes them.
         "experience_min_success_rate_initial": 0.7,
         "experience_limit": 5,
+        # v1.2.22: per-agent in-memory mirror cap (legacy 5,000). Raise for
+        # larger single-process deployments; DB-side retrieval lands in v1.3.
+        "max_items": 20000,
         "research_top_k": 5,
         "context_limit": 2,
         # Deprecated since v1.2.13: unused — experience scoring no longer has
         # a constant recency term (freshness is the single recency lever).
         # "recency_multiplier": 0.5,
         "state_scan_limit": 1000,
+    },
+    "storage": {
+        # v1.2.22: startup mirror limit and knowledge content cap. The legacy
+        # constants were 5,000 and 2,000; both are now configurable.
+        "load_limit": 20000,
+        "max_content_chars": 4000,
     },
     "inference": {
         "min_occurrence": 2,
@@ -265,6 +274,9 @@ class ConfigManager:
             "rl.learning_rate": (float, lambda v: 0 < v < 1),
             "rl.decay_factor": (float, lambda v: 0 < v < 1),
             "rl.max_buffer_size": (int, lambda v: v > 0),
+            "retrieval.max_items": (int, lambda v: v > 0),
+            "storage.load_limit": (int, lambda v: v > 0),
+            "storage.max_content_chars": (int, lambda v: v >= 256),
         }
         self._invalid_keys = set()
         for section_key, (expected_type, validator) in schema.items():

@@ -64,6 +64,9 @@ reflection:
   gate_n_boot: 3000
 
 retrieval:
+  # v1.2.22: per-agent in-memory mirror cap (legacy 5,000). Raise for larger
+  # single-process deployments; DB-side retrieval lands in v1.3.
+  max_items: 20000
   # experience_limit caps the candidate count. experience_min_success_rate_initial
   # is a SWITCH, not a rate: >0.5 drops failed experiences, <=0.5 includes them
   # (and the failed-retry score boost applies). Entries carry only success: bool.
@@ -85,6 +88,12 @@ retrieval:
   # retrieval for up to ~181s (60s timeout × 3 attempts). When on, the call is
   # hard-bounded to 5s. Set true only if keyword domains are insufficient.
   llm_domain_detect: false
+
+# v1.2.22: storage limits. load_limit bounds the startup in-memory mirror;
+# max_content_chars replaces the legacy 2,000-char knowledge truncation.
+storage:
+  load_limit: 20000
+  max_content_chars: 4000
 
 # Client integration hooks (v1.2.21). Used by the Claude Code plugin and the
 # OpenCode plugin through POST /api/hooks/{claude,opencode}.

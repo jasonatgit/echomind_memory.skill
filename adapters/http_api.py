@@ -482,10 +482,14 @@ def api_reload_config(auth=Depends(verify_api_key)):
 
 
 class DeleteRequest(BaseModel):
-    memory_type: str
+    # delete-user ignores this field; keep a default so the documented payload
+    # (user_id/profile/confirm) is sufficient.
+    memory_type: str = "user"
     memory_id: Optional[str] = None
     user_id: Optional[str] = None
     profile: Optional[str] = None
+    # v1.2.22: destructive account deletion requires an explicit confirmation.
+    confirm: Optional[str] = None
 
 @app.delete("/api/memory/{memory_type}/{memory_id}")
 def api_delete_memory(memory_type: str, memory_id: str, auth=Depends(verify_api_key)):
@@ -528,6 +532,11 @@ def api_query_memory(req: QueryRequest, auth=Depends(verify_api_key)):
 def api_delete_user(req: DeleteRequest, auth=Depends(verify_api_key)):
     if not req.user_id:
         raise HTTPException(status_code=422, detail="user_id required")
+    if str(req.confirm or "") != str(req.user_id):
+        raise HTTPException(
+            status_code=400,
+            detail="confirm must equal user_id for delete-user",
+        )
     try:
         counts = memory_agent.delete_user_memories(req.user_id, profile=req.profile)
         return {"status": "deleted", "user_id": req.user_id, "counts": counts}

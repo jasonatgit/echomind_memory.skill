@@ -72,8 +72,10 @@
 |-----------|------|:---:|---------|-------------|
 | `user_id` | string | ✅ | | User identifier |
 | `profile` | string | | | Delete only this profile; omit to delete all profiles for the user (v1.2.20) |
+| `confirm` | string | ✅ | | Must equal `user_id` (v1.2.22); mismatch/missing returns 400 |
 
 The in-memory retrieval caches are purged and reloaded, so deleted memories are not returned before a restart.
+**Breaking in v1.2.22:** existing clients must add `confirm=<user_id>`.
 
 #### POST /api/memory/query
 Structured provenance query (v1.2.14) — exact source predicates, **no relevance scoring**. Results merge across the selected memory tables, newest first. One day's memories: `date_from` = `date_to` = `YYYY-MM-DD`.
