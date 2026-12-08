@@ -5,6 +5,7 @@ import logging
 import hashlib
 from typing import Dict, List, Optional, Set
 
+from ..scoring import parse_db_ts
 from ..models.experience import ExperienceEntry
 from ..provenance import tags_match
 
@@ -32,7 +33,17 @@ class ExperienceMemoryAgent:
         logger.warning(
             "%s eviction: store=%d > max_items=%d; evicting %d oldest",
             self.__class__.__name__, len(self.store), limit, excess)
-        evicted_keys = list(self.store.keys())[:excess]
+
+        def _age(entry: ExperienceEntry) -> float:
+            meta = entry.metadata if isinstance(entry.metadata, dict) else {}
+            timestamp = (getattr(entry, "last_access_at", None)
+                         or meta.get("last_access_at")
+                         or meta.get("last_updated") or entry.created_at)
+            parsed = parse_db_ts(timestamp)
+            return parsed.timestamp() if parsed else float("-inf")
+
+        evicted_keys = sorted(
+            self.store, key=lambda entry_id: _age(self.store[entry_id]))[:excess]
         for k in evicted_keys:
             entry = self.store.get(k)
             if entry:

@@ -3,7 +3,11 @@
 
 import json
 import os
+import re
 import sys
+import time
+import uuid
+from collections import defaultdict
 from typing import Any, Dict, List, Optional
 from contextlib import asynccontextmanager
 
@@ -20,6 +24,7 @@ from core._reflective_version import get_echomind_version
 from core.config_manager import get_config_manager
 from core.provenance import normalize_origin_client
 from core.models.context import ContextMessage
+from core.storage.schema import LATEST_SCHEMA_VERSION, REQUIRED_TABLES
 
 logger = logging.getLogger("EchoMind.API")
 
@@ -82,6 +87,69 @@ app = FastAPI(title="EchoMind Memory", version=get_echomind_version(), lifespan=
 cors_origins = cfg.get("cors_origins", ["http://localhost:8005"])
 app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-API-Key"])
 
+_STARTED_AT = time.time()
+_METRIC_REQUESTS = defaultdict(int)
+_METRIC_DURATION = defaultdict(float)
+_REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
+_METRIC_TABLES = {
+    "knowledge": "knowledge_memory",
+    "experience": "experience_memory",
+    "task": "task_memory",
+    "context": "context_memory",
+    "user": "user_memory",
+    "paper": "research_papers",
+    "note": "research_notes",
+    "transcript": "session_transcripts",
+    "reflection": "reflections",
+    "memory_state": "memory_states",
+    "knowledge_evolution": "knowledge_evolution",
+    "context_archive": "context_archive",
+    "hit_history": "hit_history",
+    "reflection_daily_count": "reflection_daily_count",
+}
+
+
+@app.middleware("http")
+async def _request_id_metrics(request: Request, call_next):
+    supplied_rid = request.headers.get("X-Request-ID", "")
+    rid = (supplied_rid if _REQUEST_ID_RE.fullmatch(supplied_rid)
+           else uuid.uuid4().hex)
+    request.state.request_id = rid
+    t0 = time.perf_counter()
+    response = await call_next(request)
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    route = getattr(request.scope.get("route"), "path", None) or "__unmatched__"
+    key = (route, request.method, str(response.status_code))
+    _METRIC_REQUESTS[key] += 1
+    _METRIC_DURATION[key] += elapsed_ms
+    if response.status_code >= 500:
+        logger.warning(
+            "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+            rid, request.method, route, response.status_code, elapsed_ms)
+    elif response.status_code >= 400 or elapsed_ms >= 1000.0:
+        logger.info(
+            "request_id=%s method=%s path=%s status=%s duration_ms=%.1f",
+            rid, request.method, route, response.status_code, elapsed_ms)
+    response.headers["X-Request-ID"] = rid
+    return response
+
+
+def _readiness_snapshot(db) -> Dict[str, Any]:
+    """Return readiness facts without conflating memory-state rows with tables."""
+    tables = set(db.get_table_names())
+    missing = sorted(set(REQUIRED_TABLES) - tables)
+    schema_version = db.get_schema_version()
+    ready = not missing and schema_version == LATEST_SCHEMA_VERSION
+    return {
+        "status": "ready" if ready else "not_ready",
+        "tables": len(tables),
+        "required_tables": len(REQUIRED_TABLES),
+        "missing_tables": missing,
+        "schema_version": schema_version,
+        "latest_schema_version": LATEST_SCHEMA_VERSION,
+        "fts_enabled": bool(getattr(db, "_fts_enabled", False)),
+    }
+
 
 # ── Health ──
 @app.get("/health")
@@ -89,6 +157,67 @@ async def health():
     return {"status": "ok", "storage": "sqlite",
             "db": os.path.basename(str(memory_agent.db.db_path)),
             "version": get_echomind_version()}
+
+
+@app.get("/ready")
+def ready(auth=Depends(verify_api_key)):
+    try:
+        snapshot = _readiness_snapshot(memory_agent.db)
+        payload = {"version": get_echomind_version(), "storage": "sqlite",
+                   **snapshot}
+        if snapshot["status"] != "ready":
+            logger.warning("ready check failed: %s", snapshot)
+            return JSONResponse(status_code=503, content=payload)
+        return payload
+    except Exception as e:
+        logger.warning("ready check failed: %s", e)
+        return JSONResponse(status_code=503, content={"status": "not_ready", "detail": "storage unavailable"})
+
+
+@app.get("/metrics")
+def metrics(auth=Depends(verify_api_key)):
+    lines = [
+        "# HELP echomind_up Service is up",
+        "# TYPE echomind_up gauge",
+        "echomind_up 1",
+        "# HELP echomind_uptime_seconds Uptime",
+        "# TYPE echomind_uptime_seconds gauge",
+        f"echomind_uptime_seconds {max(0.0, time.time() - _STARTED_AT):.3f}",
+        f'echomind_info{{version="{get_echomind_version()}"}} 1',
+    ]
+    # Each table is probed independently: a single missing/legacy table must
+    # not abort the whole block and silently drop the remaining metrics.
+    for name, table in _METRIC_TABLES.items():
+        try:
+            row = memory_agent.db._conn.execute(
+                f"SELECT COUNT(*) FROM {table}").fetchone()
+            lines.append(f'echomind_memory_rows{{table="{name}"}} {int(row[0])}')
+        except Exception as e:
+            logger.debug("metrics: table %s unavailable: %s", table, e)
+    try:
+        if getattr(memory_agent.db, "_fts_enabled", False):
+            row = memory_agent.db._conn.execute(
+                "SELECT COUNT(*) FROM knowledge_fts").fetchone()
+            lines.append(f'echomind_fts_rows {int(row[0])}')
+    except Exception as e:
+        logger.debug("metrics: fts count failed: %s", e)
+    try:
+        lines.append(f'echomind_db_bytes {os.path.getsize(memory_agent.db.db_path)}')
+    except (OSError, TypeError):
+        pass
+    lines += [
+        "# HELP echomind_requests_total HTTP requests",
+        "# TYPE echomind_requests_total counter",
+    ]
+    for (route, method, status), count in _METRIC_REQUESTS.items():
+        lines.append(f'echomind_requests_total{{path="{route}",method="{method}",status="{status}"}} {count}')
+    lines += [
+        "# HELP echomind_request_duration_ms_sum HTTP duration sum",
+        "# TYPE echomind_request_duration_ms_sum counter",
+    ]
+    for (route, method, status), total in _METRIC_DURATION.items():
+        lines.append(f'echomind_request_duration_ms_sum{{path="{route}",method="{method}",status="{status}"}} {total:.3f}')
+    return Response("\n".join(lines) + "\n", media_type="text/plain")
 
 
 # ── Models ──
@@ -237,6 +366,7 @@ def api_retrieve(req: RetrieveRequest, auth=Depends(verify_api_key)):
             "experience_memory": result.get("raw_memory_sources", {}).get("experience", []),
             "knowledge_memory": result.get("raw_memory_sources", {}).get("knowledge", []),
             "confidence_score": result.get("confidence_score", 0.0),
+            "evidence": result.get("evidence", {}),
             "used_weights": memory_agent.rl_optimizer.get_current_weights(),
             "feedback_requested": result.get("feedback_request", False),
             "raw_memory_sources": result.get("raw_memory_sources", {}),

@@ -65,6 +65,17 @@
 | **Adaptive Reflection Batch** | Dynamically adjusts reflection trigger threshold based on weekly user activity |
 | **Few-Shot Anchoring** | Rapidly builds memory norms from small samples, improving memory quality |
 
+### Read Path, Chunking & Evidence (v1.3.0+)
+| Capability | Description |
+|------|------|
+| **FTS5/BM25 Retrieval** | Knowledge is queried from SQLite FTS5 with user/project/profile scoping, tag pushdown and parent dedupe; `retrieval.engine=legacy` is a rollback switch and CJK falls back to DB n-gram LIKE |
+| **Chunking** | Long knowledge is chunked before storage (code-block safe) with `parent_id/chunk_index/chunk_total`; legacy rows are de-duplicated by historical 2k/4k prefixes |
+| **Evidence Signal** | `retrieve` returns `evidence` (`sufficiency`, `coverage`, `abstain_recommended`, `reason`, `support_ids`); exposed over HTTP, MCP, Hermes and the Hermes prefetch path |
+| **Read-path Performance** | Lifecycle sweep leaves the hot path; BEIR p95 ~77ms, LOCOMO ~57ms, PerLTQA ~33ms; production-venv startup median ~1.9s (target <2.5s; <1.5s was below the fixed process-start floor) |
+| **Operations** | `/ready`, `/metrics`, request-id; `echomind reindex --rechunk` for legacy long rows |
+
+> **Known gap (v1.3.0):** OverAnswer is 0.2778 with the product evidence signal (SQuAD2 bench verifier 0.2121) versus the accepted 0.20 target. This is an explicit known gap tracked for v1.3.1, not a waived threshold. FTS currently covers knowledge; experience/task and context-append work remain on the v1.3.x/v1.4 roadmap.
+
 ### User Understanding
 | Capability | Description |
 |------|------|
@@ -119,6 +130,7 @@ When a query involves the following *domain keywords* or related *semantics*, th
 
 | Date | Title |
 |:-----|:------|
+| 2026-12 | [EchoMind v1.3.0: How Our Evaluation and Quality System Drove a Read-Path Rewrite](blog/echomind-v1.3-read-path-evidence-article-en.md) |
 | 2026-11 | 🔌[EchoMind × Hermes / Claude Code / OpenCode: Automatic Long-Term Memory for Your Agents](blog/echomind-client-integrations-article-en.md) |
 | 2026-10 | 🔁[EchoMind × Recuris: Teaching Memory to Attribute, Not Just Summarize](blog/echomind-recuris-absorption-article-en.md) |
 | 2026-08 | 🎯[ EchoMind： 集成 DSH 为长期记忆服务（MCP）— 实施报告](blog/echomind-dsh-mcp-integration-report.md) |
@@ -138,6 +150,8 @@ When a query involves the following *domain keywords* or related *semantics*, th
 
 | Version | Highlights |
 |:--------|:-----------|
+| v1.3.0 | *Read path, chunking and evidence: FTS5/BM25 DB-side knowledge retrieval with scoped filters and legacy fallback; parent/chunk storage with legacy de-duplication; evidence sufficiency/abstain signal over HTTP/MCP/Hermes; lifecycle off the hot path (BEIR p95 ~77ms, startup ~1.9s production venv, target <2.5s); /ready, /metrics, request-id, reindex --rechunk. Known gap: OverAnswer 0.2778 (verifier 0.2121) vs accepted 0.20 target.* |
+| v1.2.22 | *Configurable mirror/load/content limits (20k/20k/4k), control-tag injection hardening, delete-user confirmation, B1/B2 regression coverage.* |
 | v1.2.21 | *Automatic memory for Claude Code and OpenCode: fail-open hook endpoints (`/api/hooks/claude|opencode`), Claude Code plugin (SessionStart briefing, per-prompt recall, idempotent Stop/PreCompact/SessionEnd store), OpenCode dual V1/V2 plugin (recall injection + session.idle store), provenance-aware project/user mapping, bounded context blocks, and integration docs.* |
 | v1.2.20 | *Hermes v0.23.1 adaptation (per-profile config/LLM isolation, MemoryProvider subclass, context-propagating threads, recall/identity hooks, env API key, model.default/providers.* LLM sync) + full audit fixes (global knowledge recall, delete/cleanup memory purge, reflection cap, task status/id, access_count/trust reload, C2, db.path/pragmas, extract_knowledge gate) + follow-up fixes (CLI preferences nesting, trace rows excluded from context recall, config hot-reload rebuilds the LLM client, save_config scalar-db/0600, config-derived identity_signature, RL cursor preserved, _safe_bool, score clamp).* |
 | v1.2.19 | *structured retrieval trace (migration v12), component-attributed reflection (primary_owner/failure_type, both engines), fingerprint gate (unobserved ≠ signal), paired bootstrap gate for knowledge updates (grayscale OFF).* |

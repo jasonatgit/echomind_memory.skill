@@ -1,6 +1,9 @@
 """Tests for SQLite storage layer — CRUD, transactions, migrations."""
 
 import json
+import threading
+
+import pytest
 
 
 class TestSqliteStoreInit:
@@ -240,3 +243,470 @@ class TestStableTaskKey:
         assert not any(t["id"] == stable_memory_key("u1", "s:1") for t in tasks)
         # Deleting a non-existent pair returns False.
         assert sqlite_store.delete_task("u1", "missing") is False
+
+
+class TestDeletesAreAtomic:
+    """P1-7 (v1.3.0): multi-statement deletes must be all-or-nothing.
+
+    Before the fix the row delete committed on its own and the lifecycle /
+    evolution cascade committed separately, so a failure in between left a
+    ghost lifecycle row (or a half-erased user) behind. Injecting a failure
+    into the cascade now proves the row itself rolled back.
+    """
+
+    @staticmethod
+    def _boom(*_args, **_kwargs):
+        raise RuntimeError("injected cascade failure")
+
+    def test_delete_memory_rolls_back_when_cascade_fails(self, sqlite_store):
+        sqlite_store.save_knowledge("k:atomic", "general", "alpha beta",
+                                    user_id="u", project="p", profile="f")
+        sqlite_store._delete_evolution_edges = self._boom
+        with pytest.raises(RuntimeError, match="injected cascade failure"):
+            sqlite_store.delete_memory("knowledge", "k:atomic")
+        # The main row must still be there: the DELETE rolled back.
+        survived = sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE id='k:atomic'"
+        ).fetchone()[0]
+        assert survived == 1
+        # And the store is still usable afterwards (no dangling transaction).
+        assert sqlite_store._conn.in_transaction is False
+        assert sqlite_store.get_memory_state("knowledge", "k:atomic") == "active"
+
+    def test_delete_memory_still_deletes_on_success(self, sqlite_store):
+        sqlite_store.save_knowledge("k:ok", "general", "alpha",
+                                    user_id="u", project="p", profile="f")
+        assert sqlite_store.delete_memory("knowledge", "k:ok") is True
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE id='k:ok'"
+        ).fetchone()[0] == 0
+
+    def test_delete_user_memories_rolls_back_when_cascade_fails(self, sqlite_store):
+        sqlite_store.save_knowledge("k:u1", "general", "alpha", user_id="u")
+        sqlite_store.save_task("u", "t1", "T", "open", [], {})
+        sqlite_store._delete_memory_states = self._boom
+        with pytest.raises(RuntimeError, match="injected cascade failure"):
+            sqlite_store.delete_user_memories("u")
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE user_id='u'"
+        ).fetchone()[0] == 1
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM task_memory WHERE user_id='u'"
+        ).fetchone()[0] == 1
+
+    def test_delete_expired_rolls_back_when_cascade_fails(self, sqlite_store):
+        sqlite_store.save_knowledge("k:old", "general", "alpha",
+                                    user_id="u", project="p", profile="f")
+        with sqlite_store._lock:
+            sqlite_store._conn.execute(
+                "UPDATE knowledge_memory SET last_access_at=?, updated_at=? "
+                "WHERE id='k:old'",
+                ("2020-01-01 00:00:00", "2020-01-01 00:00:00"),
+            )
+            sqlite_store._conn.commit()
+        sqlite_store._delete_memory_states = self._boom
+        with pytest.raises(RuntimeError, match="injected cascade failure"):
+            sqlite_store.delete_expired({"knowledge": 30})
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE id='k:old'"
+        ).fetchone()[0] == 1
+
+
+class TestDeleteExpiredUnparseableTimestamp:
+    """P1-6/P1-7 (v1.3.0): a timestamp SQLite cannot parse must never be
+    treated as expired — that turned one malformed value into silent,
+    unrecoverable deletion on the next TTL sweep.
+    """
+
+    def _set_timestamps(self, store, knowledge_id, last_access, updated):
+        with store._lock:
+            store._conn.execute(
+                "UPDATE knowledge_memory SET last_access_at=?, updated_at=? "
+                "WHERE id=?", (last_access, updated, knowledge_id))
+            store._conn.commit()
+
+    def test_unparseable_timestamp_is_kept(self, sqlite_store):
+        sqlite_store.save_knowledge("k:garbage", "general", "alpha",
+                                    user_id="u", project="p", profile="f")
+        self._set_timestamps(sqlite_store, "k:garbage", "", "not-a-date")
+        counts = sqlite_store.delete_expired({"knowledge": 30})
+        assert counts.get("knowledge") == 0
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE id='k:garbage'"
+        ).fetchone()[0] == 1
+
+    def test_genuinely_old_row_is_still_deleted(self, sqlite_store):
+        # Control for the test above: the sweep does fire on real timestamps,
+        # so "kept" above means "unparseable", not "TTL never worked".
+        sqlite_store.save_knowledge("k:old", "general", "alpha",
+                                    user_id="u", project="p", profile="f")
+        self._set_timestamps(sqlite_store, "k:old", "", "2020-01-01 00:00:00")
+        counts = sqlite_store.delete_expired({"knowledge": 30})
+        assert counts.get("knowledge") == 1
+        assert sqlite_store._conn.execute(
+            "SELECT COUNT(*) FROM knowledge_memory WHERE id='k:old'"
+        ).fetchone()[0] == 0
+
+    def test_mixed_batch_deletes_only_the_parseable_old_row(self, sqlite_store):
+        sqlite_store.save_knowledge("k:old", "general", "alpha",
+                                    user_id="u", project="p", profile="f")
+        sqlite_store.save_knowledge("k:bad", "general", "beta",
+                                    user_id="u", project="p", profile="f")
+        sqlite_store.save_knowledge("k:new", "general", "gamma",
+                                    user_id="u", project="p", profile="f")
+        self._set_timestamps(sqlite_store, "k:old", "", "2020-01-01 00:00:00")
+        self._set_timestamps(sqlite_store, "k:bad", "", "garbage")
+        sqlite_store.delete_expired({"knowledge": 30})
+        remaining = {r[0] for r in sqlite_store._conn.execute(
+            "SELECT id FROM knowledge_memory").fetchall()}
+        assert remaining == {"k:bad", "k:new"}
+
+
+class _HeldStoreLock:
+    """Hold ``store._lock`` in a helper thread for the duration of the block.
+
+    RLock is re-entrant only within one thread, so any read path that takes the
+    lock must block here — which is exactly what we want to observe.
+    """
+
+    def __init__(self, store):
+        self.store = store
+        self._held = threading.Event()
+        self._release = threading.Event()
+        self._thread = threading.Thread(target=self._run, daemon=True)
+
+    def _run(self):
+        with self.store._lock:
+            self._held.set()
+            self._release.wait(timeout=30)
+
+    def __enter__(self):
+        self._thread.start()
+        assert self._held.wait(timeout=30), "helper thread never got the lock"
+        return self
+
+    def __exit__(self, *_exc):
+        self._release.set()
+        self._thread.join(timeout=30)
+        return False
+
+
+class TestReadPathsAreLocked:
+    """P1-7 (v1.3.0): read paths used the shared connection without the lock,
+    so a concurrent write could interleave cursors ("recursive use of
+    cursors not allowed") or expose a half-applied batch.
+
+    The concurrency smoke test below cannot prove this — CPython serialises
+    enough of the sqlite3 module that an unlocked read usually survives by
+    luck. The deterministic test holds the lock from another thread and checks
+    that each read actually waits for it.
+    """
+
+    #: Read entry points that had no lock before the fix.
+    READS = {
+        "load_knowledge": lambda s: s.load_knowledge(),
+        "load_users": lambda s: s.load_users(),
+        "load_research_notes": lambda s: s.load_research_notes(),
+        "search_knowledge_fts": lambda s: s.search_knowledge_fts("alpha"),
+        "search_context": lambda s: s.search_context("u", "hi"),
+        "search_transcripts": lambda s: s.search_transcripts("hi", user_id="u"),
+        "get_memory_stats": lambda s: s.get_memory_stats(),
+        "get_memory_state": lambda s: s.get_memory_state("knowledge", "k:1"),
+        "get_evolution_chain": lambda s: s.get_evolution_chain("k:1"),
+        "load_contexts": lambda s: s.load_contexts(),
+        "get_table_names": lambda s: s.get_table_names(),
+    }
+
+    @pytest.mark.parametrize("name", sorted(READS))
+    def test_read_waits_for_the_store_lock(self, sqlite_store, name):
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta",
+                                    user_id="u", project="p", profile="f")
+        sqlite_store.save_context("s:1", "u", [{"role": "user", "content": "hi"}],
+                                  project="p", profile="default")
+        read = self.READS[name]
+        finished = threading.Event()
+        error = []
+
+        def _reader():
+            try:
+                read(sqlite_store)
+            except Exception as exc:      # noqa: BLE001 - surfaced below
+                error.append(exc)
+            finally:
+                finished.set()
+
+        with _HeldStoreLock(sqlite_store):
+            worker = threading.Thread(target=_reader, daemon=True)
+            worker.start()
+            # 0.25s is far longer than any of these reads needs on a temp DB.
+            blocked = not finished.wait(timeout=0.25)
+            del worker
+        assert blocked, f"{name} did not take the store lock"
+        assert finished.wait(timeout=30), f"{name} never completed"
+        assert not error, f"{name} raised: {error!r}"
+
+    def test_concurrent_reads_and_writes_do_not_raise(self, sqlite_store):
+        errors = []
+
+        def writer():
+            try:
+                for i in range(60):
+                    sqlite_store.save_knowledge(
+                        f"k:conc{i}", "general", f"alpha beta {i}",
+                        user_id="u", project="p", profile="f")
+            except Exception as exc:      # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        def reader():
+            try:
+                for _ in range(60):
+                    sqlite_store.load_knowledge()
+                    sqlite_store.load_users()
+                    sqlite_store.search_knowledge_fts("alpha", limit=5)
+                    sqlite_store.get_memory_stats()
+            except Exception as exc:      # noqa: BLE001 - reported below
+                errors.append(exc)
+
+        threads = [threading.Thread(target=writer),
+                   threading.Thread(target=reader),
+                   threading.Thread(target=reader)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(timeout=60)
+        assert not errors, f"concurrent access raised: {errors!r}"
+
+
+class TestLoadResearchNotesIsBounded:
+    """P1-7 (v1.3.0): load_research_notes was the only loader without a LIMIT,
+    reading the whole table on every recall.
+    """
+
+    @staticmethod
+    def _seed(store, count):
+        for i in range(count):
+            store.save_research_note(f"n{i}", "u", f"topic {i}", f"body {i}")
+
+    def test_explicit_limit_is_honoured(self, sqlite_store):
+        self._seed(sqlite_store, 5)
+        assert len(sqlite_store.load_research_notes(limit=2)) == 2
+
+    def test_default_limit_applies(self, sqlite_store):
+        sqlite_store._load_limit = 3
+        self._seed(sqlite_store, 8)
+        assert len(sqlite_store.load_research_notes()) == 3
+
+    def test_scope_filters_still_work_with_limit(self, sqlite_store):
+        sqlite_store.save_research_note("n:a", "alice", "t", "body", project="p")
+        self._seed(sqlite_store, 5)      # user "u"
+        rows = sqlite_store.load_research_notes(user_id="alice", limit=10)
+        assert [r["id"] for r in rows] == ["n:a"]
+
+
+class TestScopedReadsUseIndexes:
+    """P1-7 (v1.3.0) / migration 15: the ORDER BY columns of the scoped and
+    unbounded loaders are indexed, and the knowledge scope predicate is
+    written as a seekable ``IN`` over the normalized value.
+    """
+
+    @staticmethod
+    def _plan(store, sql, params=()):
+        return [r[-1] for r in store._conn.execute(
+            "EXPLAIN QUERY PLAN " + sql, params).fetchall()]
+
+    def test_migration_15_indexes_exist(self, sqlite_store):
+        names = {r[0] for r in sqlite_store._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
+        for expected in ("idx_context_updated", "idx_transcripts_updated",
+                         "idx_evolution_created", "idx_context_user_updated",
+                         "idx_transcripts_user_updated",
+                         "idx_knowledge_scope_norm"):
+            assert expected in names, f"Missing index: {expected}"
+
+    def test_schema_version_is_at_least_15(self, sqlite_store):
+        assert sqlite_store.get_schema_version() >= 15
+
+    def test_unscoped_context_load_orders_by_index(self, sqlite_store):
+        plan = self._plan(
+            sqlite_store,
+            "SELECT * FROM context_memory ORDER BY updated_at DESC LIMIT ?",
+            (100,))
+        assert any("idx_context_updated" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+
+    def test_scoped_context_read_uses_composite_index(self, sqlite_store):
+        plan = self._plan(
+            sqlite_store,
+            "SELECT * FROM context_memory WHERE user_id = ? AND profile = ? "
+            "AND messages NOT IN ('[]', '') ORDER BY updated_at DESC LIMIT ?",
+            ("u", "default", 3))
+        assert any("idx_context_user_updated" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+
+    def test_scoped_transcript_read_uses_composite_index(self, sqlite_store):
+        plan = self._plan(
+            sqlite_store,
+            "SELECT * FROM session_transcripts WHERE user_id = ? "
+            "ORDER BY updated_at DESC LIMIT ?",
+            ("u", 100))
+        assert any("idx_transcripts_user_updated" in step for step in plan), plan
+        assert not any("TEMP B-TREE" in step for step in plan), plan
+
+    def test_evolution_chain_orders_by_index(self, sqlite_store):
+        plan = self._plan(
+            sqlite_store, "SELECT * FROM knowledge_evolution ORDER BY created_at DESC")
+        assert any("idx_evolution_created" in step for step in plan), plan
+
+    def test_knowledge_scope_predicate_is_seekable(self, sqlite_store):
+        from core.storage.sqlite_store import _knowledge_scope_where
+        scope, params = _knowledge_scope_where("alice", "projA", "work")
+        sql = ("SELECT * FROM knowledge_memory WHERE "
+               + " AND ".join(scope) + " ORDER BY updated_at DESC LIMIT ?")
+        plan = self._plan(sqlite_store, sql, tuple(params) + (5,))
+        assert any("idx_knowledge_scope_norm" in step for step in plan), plan
+
+
+class TestScopePredicateEquivalence:
+    """P1-7 (v1.3.0): the OR-chain -> normalized ``IN`` rewrite must not change
+    which rows are visible. Legacy rows carry NULL/'' in project/profile, so
+    the equivalence has to be checked across those values.
+    """
+
+    USERS = ["default", "alice", "bob"]
+    SCOPES = [None, "", "default", "alice", "projA", "work"]
+
+    def _seed(self, store):
+        i = 0
+        for u in self.USERS:
+            for p in (None, "", "default", "projA"):
+                for f in (None, "", "default", "work"):
+                    i += 1
+                    store.save_knowledge(f"k:{i}", "general", f"body {i}",
+                                         user_id=u, project=p, profile=f)
+
+    @staticmethod
+    def _legacy_where(user_id, project, profile):
+        """The pre-fix predicate: OR-chains over exact values."""
+        where, params = [], []
+        if user_id is not None:
+            where.append("(user_id = ? OR user_id = 'default')")
+            params.append(user_id)
+        if project is not None:
+            where.append("(project = ? OR project IS NULL OR project = '')")
+            params.append(project)
+        if profile is not None:
+            where.append("(profile = ? OR profile IS NULL OR profile = '')")
+            params.append(profile)
+        return where, params
+
+    def test_normalized_predicate_matches_legacy_or_form(self, sqlite_store):
+        from core.storage.sqlite_store import _knowledge_scope_where
+        self._seed(sqlite_store)
+        combos = 0
+        for user_id in self.SCOPES:
+            for project in self.SCOPES:
+                for profile in self.SCOPES:
+                    combos += 1
+                    legacy_w, legacy_p = self._legacy_where(
+                        user_id, project, profile)
+                    legacy_sql = "SELECT id FROM knowledge_memory"
+                    if legacy_w:
+                        legacy_sql += " WHERE " + " AND ".join(legacy_w)
+                    legacy = {r[0] for r in sqlite_store._conn.execute(
+                        legacy_sql, legacy_p).fetchall()}
+
+                    new_w, new_p = _knowledge_scope_where(
+                        user_id, project, profile)
+                    new_sql = "SELECT id FROM knowledge_memory"
+                    if new_w:
+                        new_sql += " WHERE " + " AND ".join(new_w)
+                    new = {r[0] for r in sqlite_store._conn.execute(
+                        new_sql, new_p).fetchall()}
+
+                    assert new == legacy, (
+                        f"scope ({user_id!r}, {project!r}, {profile!r}) "
+                        f"diverged: missing={legacy - new} extra={new - legacy}")
+        assert combos == len(self.SCOPES) ** 3
+
+    def test_search_knowledge_like_without_scope_args_is_well_formed(self, sqlite_store):
+        # The redundant WHERE-OR-chain removal once left a bare `WHERE`.
+        # No scope arguments must still produce valid SQL.
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta",
+                                    user_id="u", project="p", profile="f")
+        rows = sqlite_store.search_knowledge_like("alpha")
+        assert [r["id"] for r in rows] == ["k:1"]
+
+
+class TestKnowledgeFtsUpdateTrigger:
+    """P2 (v1.3.0): the FTS update trigger used to re-index on ANY column
+    change, so the metadata-only json_set the lifecycle writes on every
+    recall re-tokenized a row whose indexed terms had not changed.
+
+    `total_changes` is the detector: an UPDATE that does not fire the trigger
+    counts 1 (the row itself), one that fires it counts 9 (the row plus the
+    delete+insert into the FTS index and its shadow tables). Docsize cannot
+    tell the two apart — re-indexing identical text reproduces the same size.
+    """
+
+    #: The row update plus the trigger's delete+insert and shadow-table writes.
+    REINDEXED = 9
+    NO_TRIGGER = 1
+
+    @staticmethod
+    def _changes_for(store, sql):
+        before = store._conn.total_changes
+        with store._lock:
+            store._conn.execute(sql)
+            store._conn.commit()
+        return store._conn.total_changes - before
+
+    def test_metadata_only_update_does_not_reindex(self, sqlite_store):
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta gamma",
+                                    user_id="u", project="p", profile="f")
+        delta = self._changes_for(
+            sqlite_store,
+            "UPDATE knowledge_memory "
+            "SET metadata=json_set(COALESCE(metadata,'{}'),"
+            "'$.trust_score', 0.9) WHERE id='k:1'")
+        assert delta == self.NO_TRIGGER
+        # The index still answers for the untouched terms.
+        assert len(sqlite_store.search_knowledge_fts("alpha")) == 1
+
+    def test_timestamp_only_update_does_not_reindex(self, sqlite_store):
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta",
+                                    user_id="u", project="p", profile="f")
+        delta = self._changes_for(
+            sqlite_store,
+            "UPDATE knowledge_memory SET updated_at=datetime('now') WHERE id='k:1'")
+        assert delta == self.NO_TRIGGER
+
+    def test_trust_score_only_update_does_not_reindex(self, sqlite_store):
+        # The lifecycle's recall-path write: trust/cognitive position only.
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta",
+                                    user_id="u", project="p", profile="f")
+        delta = self._changes_for(
+            sqlite_store,
+            "UPDATE knowledge_memory SET trust_score=0.9 WHERE id='k:1'")
+        assert delta == self.NO_TRIGGER
+
+    def test_content_update_does_reindex(self, sqlite_store):
+        sqlite_store.save_knowledge("k:1", "general", "alpha beta gamma",
+                                    user_id="u", project="p", profile="f")
+        delta = self._changes_for(
+            sqlite_store,
+            "UPDATE knowledge_memory SET content='delta epsilon' WHERE id='k:1'")
+        assert delta == self.REINDEXED
+        assert sqlite_store.search_knowledge_fts("alpha") == []
+        assert len(sqlite_store.search_knowledge_fts("delta")) == 1
+
+    def test_renaming_scope_columns_reindexes(self, sqlite_store):
+        # The trigger must still fire when an indexed (UNINDEXED-but-stored)
+        # column changes, otherwise a moved row keeps answering the old scope.
+        sqlite_store.save_knowledge("k:1", "general", "alpha", user_id="u1")
+        assert len(sqlite_store.search_knowledge_fts("alpha", user_id="u1")) == 1
+        delta = self._changes_for(
+            sqlite_store,
+            "UPDATE knowledge_memory SET user_id='u2' WHERE id='k:1'")
+        assert delta == self.REINDEXED
+        assert sqlite_store.search_knowledge_fts("alpha", user_id="u1") == []
+        assert len(sqlite_store.search_knowledge_fts("alpha", user_id="u2")) == 1

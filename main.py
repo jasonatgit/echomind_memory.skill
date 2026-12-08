@@ -159,6 +159,7 @@ def call(tool_name: str, config_path: str = None, **kwargs):
         return {
             "working_memory": working,
             "confidence_score": result.get("confidence_score", 0.0),
+            "evidence": result.get("evidence", {}),
             "used_weights": agent.rl_optimizer.get_current_weights(),
             "feedback_requested": result.get("feedback_request", False),
         }

@@ -419,12 +419,39 @@ def handle_tool_call(name, arguments, session_id: str = "",
         if "error" in result:
             return {"content": [{"type": "text", "text": f"Error: {result['error']}"}]}
         memories = result.get("working_memory", [])
+        evidence = result.get("evidence") or {}
+
+        def _evidence_line() -> str:
+            if not isinstance(evidence, dict) or not evidence:
+                return ""
+            support_ids = evidence.get("support_ids") or []
+            if isinstance(support_ids, (list, tuple, set)):
+                support = ",".join(str(s) for s in support_ids[:8])
+            else:
+                support = str(support_ids)
+            try:
+                sufficiency = f"{float(evidence.get('sufficiency', 0.0)):.4f}"
+            except (TypeError, ValueError):
+                sufficiency = "0.0000"
+            return (f"Evidence: sufficiency={sufficiency} "
+                    f"reason={evidence.get('reason', 'unknown')} "
+                    f"abstain_recommended={bool(evidence.get('abstain_recommended', False))} "
+                    f"support_ids={support}")
+
         if not memories:
-            return {"content": [{"type": "text", "text": "No relevant memories found."}]}
+            text = "No relevant memories found."
+            evidence_text = _evidence_line()
+            if evidence_text:
+                text += "\n\n" + evidence_text
+            return {"content": [{"type": "text", "text": text}]}
         # v1.2.14 provenance: surface each entry's source so the calling agent
         # can see where a memory came from at a glance.
         from core.provenance import envelope_from_record, format_origin_line
-        lines = [f"Found {len(memories)} relevant entr(ies):", ""]
+        lines = []
+        evidence_text = _evidence_line()
+        if evidence_text:
+            lines += [evidence_text, ""]
+        lines += [f"Found {len(memories)} relevant entr(ies):", ""]
         for i, m in enumerate(memories, 1):
             lines.append(f"[{i}] source={m.get('source','?')}  importance={m.get('importance',0):.2f}")
             env = envelope_from_record(m.get("metadata"))

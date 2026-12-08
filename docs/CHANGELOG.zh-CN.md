@@ -1,5 +1,83 @@
 # EchoMind 更新日志
 
+## v1.3.0 — 读路径、分块与证据信号 (2026-12-04)
+
+次版本。Schema 迁移 v13 → v15。测试 201 → **280**。
+
+### 核心改动
+
+| 领域 | 改动 |
+|------|------|
+| **DB 侧读路径** | FTS5/BM25 知识检索（external-content + 触发器）、user/project/profile 作用域过滤、tag 下推、legacy 回退与中文 DB n-gram 回退 |
+| **分块** | 长知识先分块后存储（代码块保护），带 `parent_id/chunk_index/chunk_total`；parent 级去重；旧 2k/4k 前缀识别避免重复行 |
+| **证据信号** | `retrieve` 返回 `evidence`（sufficiency/coverage/abstain_recommended/reason/support_ids）；HTTP、MCP、`main.py`、Hermes 均暴露；QA harness 可选 verifier |
+| **性能** | 生命周期 sweep 移出读热路径（按用户节流 + cognitive_pos 批量更新）；默认 hot cache 500/context 20。BEIR p95 76.7ms、LOCOMO 56.6ms、PerLTQA 33.4ms |
+| **可观测** | `/ready`、`/metrics`（物理表 + FTS 行数）、request-id 关联、鉴权就绪检查 |
+| **运维** | `echomind reindex --rechunk` 处理旧长文；partial/failed 状态与可重入 |
+
+### 实测结果（OSS，v1.2.22 → v1.3.0）
+
+| 指标 | v1.2.22 | v1.3.0 |
+|---|---:|---:|
+| memory_native R@10 | 0.4287 | **0.7030** |
+| memory_native nDCG@10 | 0.3082 | **0.5891** |
+| QA-Acc（holdout） | 0.4935 | **0.6130** |
+| Answer F1 | 0.3125 | **0.3833** |
+| AnswerRate | 0.6174 | **0.7087** |
+| BEIR p95 | ~110ms | **76.7ms** |
+| startup（生产 venv 中位数；目标 <2.5s） | 4–6s | **~1.9s** |
+
+**启动目标调整（<1.5s → <2.5s）：** 对 v1.3.0 工作树在生产 venv 做 7 次冷启动，测试机中位数约 1.9s、最大约 2.1s。剩余时间来自固定的进程启动底噪——Python/插件导入、配置解析、SQLite 打开/迁移/PRAGMA 与 FTS 就绪——不是检索本身，因此 <1.5s 在不更换运行时/打包模型时不可达。<2.5s 仍能拒绝 v1.2.22 的 4–6s 回归，并为较慢机器留出余量。基准中的 `startup_ms` 含 harness 启动开销，单独报告，不作为发布门禁。
+
+### Known gap（已接受，v1.3.1 跟踪）
+
+- **OverAnswer**：目标为 ≤0.20；v1.3.0 产品 evidence 值 **0.2778**（SQuAD2 bench verifier 0.2121）。发布决定：作为显式 known gap 接受，不静默放宽；answer-shape/更强 verifier 放 v1.3.1。
+- **Full-LME**：Core9 的 LongMemEval 仍按 2k 构建；10 题 full-content 子集 R@10 **0.8 vs 0.4**（v1.2.22），但完整 full-LME 未在可用窗口内跑完。
+- **覆盖**：FTS 主要覆盖 knowledge；experience/task 仍走 legacy。context 仍为整段 JSON。冲突/版本链仍是 v1.4。
+- **Pro**：v1.3.0 未增加可测 Pro 优势；配对仍为持平/噪声。
+
+### 迁移/兼容
+
+- 迁移 v13 新增 chunk 列与作用域索引；迁移 v14 将库内时间戳归一为单一格式（只改 SQLite 能解析的值，非法历史值原样保留）；迁移 v15 为 `ORDER BY` 列与归一化作用域谓词补索引。三者均为增量且幂等，无破坏性迁移。FTS 仍为 external-content，可幂等重建/回填。
+- `retrieval.engine=legacy` 可回退；无 FTS5 的 SQLite 回退到 DB LIKE/legacy。
+- 旧长文不自动重分块，需显式执行 `reindex --rechunk`。
+- 已对照 Hermes v0.23.3、Claude Code 2.1.331、OpenCode 1.19.6（OpenCode 2.x V2 路径待运行时验证）。
+
+### 后续缺陷修复
+
+对 v1.3.0 读路径的独立审计发现了一批基准测试**测不出来**的缺陷——它们不降低指标，只是静默地降级行为。下表各项已在工作树中修复；存储层每一项都先在临时库上复现，并由一条"在未修复代码上会失败"的回归测试覆盖。语义评分、权重加载等尚无修复的项列在本节末尾"已复现但尚未修复"表中。Schema 迁移 **v15** 只加索引（不改表、不改数据），打开数据库时幂等应用。
+
+| 领域 | 改动 |
+|------|------|
+| **事务作用域** | `transaction()` 不再依赖进程级全局状态：批次标志改为线程本地，同线程复用外层事务，嵌套帮手既不会提前提交、也不会回滚调用方的批次 |
+| **反射持久化作用域** | 反射派生的知识写入源记录的 project/profile，不再落入 default 共享桶——一次带作用域的会话产生的反思过去会变成全局可见 |
+| **删除原子性** | `delete_memory`、`delete_user_memories`、`delete_expired` 的多表级联放进同一个事务——中途失败过去会留下"用户数据删了一半"且无法回滚 |
+| **TTL 清理安全** | `_expired()` 只在时间戳**能解析且确实早于** cutoff 时判定过期。解析不了的值（历史脏数据、被截断的 ISO 串、手改的行）改为保留，不再被硬删 |
+| **读路径加锁** | 所有 loader 与检索入口都取存储锁；此前读操作共享受连接却无锁，并发下可能 `recursive use of cursors not allowed` 或读到撕裂数据 |
+| **加载上限** | `load_research_notes` 是唯一没有 `LIMIT` 的 loader，会整表读出；现与其它 loader 一样受 `storage.load_limit` 约束 |
+| **作用域索引** | 迁移 v15 新增 `idx_context_updated`、`idx_transcripts_updated`、`idx_evolution_created`、`idx_context_user_updated`、`idx_transcripts_user_updated`、`idx_knowledge_scope_norm`。按 `updated_at` 排序（并按 user/profile 过滤）不再付全表扫 + temp B-tree 的代价 |
+| **作用域谓词** | 租户/项目/profile 谓词原为 OR 链（`user_id = ? OR user_id = 'default'`、`project = ? OR project IS NULL OR project = ''`），SQLite 对 OR 链只能用到索引首列。现改为归一值上的 `IN`——结果集完全相同（由 216 种组合的差分测试验证），但可 seek |
+| **词法兜底** | `search_knowledge_like` 不再把 `LIKE` 模式求值两遍（第二遍 OR 链其实没筛掉任何行，因为评分已要求至少命中一个词）；无 scope 参数时也一定生成合法 SQL |
+| **FTS 更新触发器** | knowledge 的 FTS 触发器改为 `AFTER UPDATE OF content, id, user_id, project, profile, tags` + `WHEN old IS NOT new` 守卫。生命周期写入（`trust_score`、`access_count`、`last_access_at`）过去每次 retrieve 都触发，对未变的文本每行重建两次索引 |
+| **配置健壮性** | 配置根节点或某个段落不是映射时，构造与 `get_section()` 都不再崩；非法段落回落到文档默认值（`storage: [1,2,3]` 与 `retrieval: "oops"` 均可正常加载） |
+| **测试** | 201 → 280（HEAD → 工作树，`--collect-only` 实测）。仅 `tests/test_storage.py` 就从 21 增到 57（删除原子性、TTL 安全、11 个读入口的持锁验证、loader 上限、`EXPLAIN QUERY PLAN` 索引断言、216 组合作用域差分、用 `conn.total_changes` 验证 FTS 触发器是否触发） |
+
+### 已复现但**尚未修复**的缺陷
+
+以下各项已用可运行脚本确认，目前仍为开放状态，避免把本次审计误读为一次完整修复。
+
+| 项 | 实际行为 |
+|---|---|
+| **批量语义评分** | `_batch_score_inner` 仍取回复里前 N 个整数。模型把自己的 `[0] … [1] … [2]` 序号回显时，会被读成 `[0.0, 0.7, 0.1]` 而不是真实分数；回复过短则静默补 0 |
+| **权重加载** | `load_weights_for_user` 接受任意数值：`{'relevance': 99.0, 'recency': -5.0, …}` 原样载入（合计 94.34）。既不按 `_WEIGHT_SPEC` 做范围校验，也不归一化 |
+| **fallback 反射提示词** | `reflect` 模板（中英文）缺 `confidence` 字段，而 `ReflectionOutput.confidence` 为必填——按模板字面作答的回复会校验失败并退化为关键词抽取 |
+| **重试策略** | 永久性 4xx 仍以固定退避重试三次，且忽略 `Retry-After` |
+| **鉴权 fail-open** | `server.api_key` 写成未展开的 `${VAR}`（或该环境变量未设置）时，`verify_api_key` 只打一条告警并返回 `""`，随后放行所有请求。变量名拼错一个字母等于静默关闭鉴权，而不是启动失败 |
+
+> **残留已知失败：** `tests/test_core.py::TestReflection::test_reflect_with_llm` 因 `conftest.py` 提供了反射契约不接受的数据而失败。这是测试夹具缺陷，不是产品回归，另行跟踪。
+
+---
+
 ## v1.2.22 — 可配置规模上限 + 注入/删除加固 (2026-12-02)
 
 运维加固补丁。无 schema 迁移。测试 194 → 201。

@@ -34,6 +34,7 @@ from .learning.rl_weight_optimizer import RLWeightOptimizer
 from .storage.sqlite_store import SqliteStore, stable_memory_key
 from .lang_utils import detect_language, get_features, get_inference_keywords, tokenize as adaptive_tokenize
 from .chunking import chunk_text
+from .evidence import compute_evidence
 from . import scoring as _scoring
 from . import lang_novelty as _lang_novelty
 from .lifecycle import MemoryLifecycle
@@ -102,6 +103,31 @@ class MainMemoryAgent:
                 "storage", "load_limit", default=20000)))
         except (TypeError, ValueError):
             self._load_limit = 20000
+        try:
+            self._retrieval_engine = str(self.cfg.get(
+                "retrieval", "engine", default="fts") or "fts").lower()
+        except Exception:
+            self._retrieval_engine = "fts"
+        try:
+            self._evidence_threshold = float(self.cfg.get(
+                "retrieval", "evidence_threshold", default=0.30))
+        except (TypeError, ValueError):
+            self._evidence_threshold = 0.30
+        try:
+            self._chunk_chars = max(256, int(self.cfg.get(
+                "storage", "chunk_chars", default=1500)))
+        except (TypeError, ValueError):
+            self._chunk_chars = 1500
+        try:
+            self._hot_cache_limit = max(1, int(self.cfg.get(
+                "storage", "hot_cache_limit", default=2000)))
+        except (TypeError, ValueError):
+            self._hot_cache_limit = 2000
+        try:
+            self._hot_context_limit = max(1, int(self.cfg.get(
+                "storage", "hot_context_limit", default=100)))
+        except (TypeError, ValueError):
+            self._hot_context_limit = 100
 
         self.context_agent = ContextMemoryAgent(max_sessions=5)
         self.task_agent = TaskMemoryAgent(max_items=self._max_items)
@@ -158,6 +184,7 @@ class MainMemoryAgent:
         # main.py's atexit call could not supply the required user_id).
         self._pending_reflection_user = ""
         self._pending_reflection_profile = ""
+        self._pending_reflection_project = ""
         # P2-2 (v1.2.17 review): platform of the pending reflection, so shutdown
         # attributes it to the right transport rather than hardcoding hermes.
         self._pending_reflection_platform = ""
@@ -219,7 +246,11 @@ class MainMemoryAgent:
 
     def _load_from_db(self):
         """Restore all memories from SQLite to memory agents."""
-        all_data = self.db.load_all()
+        all_data = self.db.load_all(
+            hot_knowledge_limit=(self._hot_cache_limit
+                                 if self._retrieval_engine == "fts" else None),
+            hot_context_limit=(self._hot_context_limit
+                               if self._retrieval_engine == "fts" else None))
         loaded = {"users": 0, "tasks": 0, "experiences": 0, "contexts": 0,
                    "knowledge": 0, "papers": 0, "notes": 0}
 
@@ -359,9 +390,12 @@ class MainMemoryAgent:
             # F5 (v1.2.15 audit): the index key is tenant-scoped, matching
             # add_document's hash so cross-user same-content rows don't
             # collapse into one in-memory entry.
+            _emeta = entry.metadata if isinstance(entry.metadata, dict) else {}
             self.knowledge_agent._content_index[
                 self.knowledge_agent._tenant_content_hash(
-                    self.knowledge_agent._entry_uid(entry), entry.content)
+                    self.knowledge_agent._entry_uid(entry), entry.content,
+                    project=_emeta.get("project", ""),
+                    profile=_emeta.get("profile", ""))
             ] = entry.id
             loaded["knowledge"] += 1
 
@@ -507,10 +541,11 @@ class MainMemoryAgent:
         self._pending_reflection = False
         self._pending_reflection_user = ""
         self._pending_reflection_profile = ""
+        self._pending_reflection_project = ""
         self._pending_reflection_platform = ""
 
     def _set_pending(self, user_id: str, profile: str = None,
-                     platform: str = None):
+                     platform: str = None, project: str = None):
         """Mark a pending auto-reflection and the user/profile it belongs to.
 
         P0-1 (v1.2.16 audit): a bare boolean told the exit path only that a
@@ -526,11 +561,13 @@ class MainMemoryAgent:
         self._pending_reflection = True
         self._pending_reflection_user = user_id
         self._pending_reflection_profile = profile or ""
+        if project:
+            self._pending_reflection_project = project
         if platform:
             self._pending_reflection_platform = platform
 
     def _set_pending_owner(self, user_id: str, profile: str = None,
-                           platform: str = None):
+                           platform: str = None, project: str = None):
         """Record WHO a reflection would belong to, WITHOUT marking one due.
 
         P2-7 (v1.2.17 review): hermes_provider.shutdown() used _set_pending() as
@@ -541,6 +578,8 @@ class MainMemoryAgent:
         """
         self._pending_reflection_user = user_id
         self._pending_reflection_profile = profile or ""
+        if project:
+            self._pending_reflection_project = project
         if platform:
             self._pending_reflection_platform = platform
 
@@ -878,6 +917,32 @@ class MainMemoryAgent:
             filtered[source] = kept
         return filtered
 
+    @staticmethod
+    def _merge_knowledge_hits(primary: List[Dict], secondary: List[Dict],
+                              limit: int = 10) -> List[Dict]:
+        """Merge two knowledge candidate lists, deduplicating whole documents.
+
+        ``primary`` (DB/FTS) wins ties, but its parent key still suppresses a
+        duplicate sibling from ``secondary`` (legacy RAM). This prevents both
+        double-counting chunks and the old FTS-short-circuits-legacy behavior.
+        """
+        merged: List[Dict] = []
+        seen: set = set()
+        for hit in list(primary or []) + list(secondary or []):
+            if not isinstance(hit, dict):
+                continue
+            meta = hit.get("metadata") if isinstance(hit.get("metadata"), dict) else {}
+            key = str(meta.get("parent_id") or hit.get("parent_id")
+                      or meta.get("id") or hit.get("id") or
+                      str(hit.get("content") or "")[:80])
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(hit)
+            if len(merged) >= max(1, int(limit)):
+                break
+        return merged
+
     def retrieve_for_task(self, task_context: str, user_id: str,
                          task_id: Optional[str] = None,
                          platform: Optional[str] = None,
@@ -927,10 +992,43 @@ class MainMemoryAgent:
 
         # Always retrieve knowledge and experience (Bug fix: previously gated on rigid keywords)
         # v1.2.14: tags plumbed through to the agent-level filters.
-        retrieved["knowledge"] = self.knowledge_agent.search(
+        knowledge_hits = []
+        if self._retrieval_engine == "fts" and self._persistence_enabled:
+            # unicode61 treats contiguous Chinese prose as one token, so an
+            # unsegmented CJK query would silently miss rows. Route CJK through
+            # the DB-side gram search instead of relying on the truncated RAM
+            # mirror. English keeps BM25 ordering, with lexical search used only
+            # when FTS5 is unavailable or returns nothing.
+            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", task_context or ""))
+            if not has_cjk:
+                try:
+                    knowledge_hits = self.db.search_knowledge_fts(
+                        task_context, user_id=user_id, project=project,
+                        profile=profile, tags=tags, tags_match_all=tags_match_all,
+                        limit=5)
+                except Exception as exc:
+                    logger.debug("FTS knowledge search failed, falling back: %s", exc)
+                    knowledge_hits = []
+            if not knowledge_hits:
+                try:
+                    knowledge_hits = self.db.search_knowledge_like(
+                        task_context, user_id=user_id, project=project,
+                        profile=profile, tags=tags, tags_match_all=tags_match_all,
+                        limit=5)
+                except Exception as exc:
+                    logger.debug("DB lexical knowledge search failed, falling back: %s", exc)
+                    knowledge_hits = []
+        legacy_knowledge = self.knowledge_agent.search(
             query=task_context, domain=features.get("research_domain", "general"), user_id=user_id,
             project=project, session_id=session_id, top_k=5,
             profile=profile, tags=tags, tags_match_all=tags_match_all)
+        # FTS/BM25 and the legacy lexical scorer have different failure modes
+        # (tokenization, stopwords, truncation). Merge both candidate sets and
+        # deduplicate by parent instead of letting a non-empty FTS result hide
+        # a better-ranked legacy candidate.
+        knowledge_hits = self._merge_knowledge_hits(
+            knowledge_hits, legacy_knowledge, limit=10)
+        retrieved["knowledge"] = knowledge_hits
         retrieved["experience"] = self.experience_agent.find_similar_tasks(
             task_context=task_context, task_type=features["task_type"],
             user_id=user_id, project=project, session_id=session_id,
@@ -1029,6 +1127,9 @@ class MainMemoryAgent:
         except Exception as e:
             logger.debug("retrieval trace persist failed: %s", e)
 
+        evidence = compute_evidence(
+            task_context, top_memories, confidence=float(confidence),
+            threshold=self._evidence_threshold)
         return {
             "working_memory": top_memories,
             "behavior_hints": behavior_hints,
@@ -1037,6 +1138,7 @@ class MainMemoryAgent:
             "feedback_request": True,
             "retrieved_memories": top_memories,
             "confidence_score": float(confidence),
+            "evidence": evidence,
             "user": retrieved.get("user", {}),
         }
 
@@ -1080,10 +1182,37 @@ class MainMemoryAgent:
             logger.debug("memory_briefing: user lookup failed", exc_info=True)
 
         try:
-            kwargs = {"user_id": user_id, "profile": profile}
-            if project:
-                kwargs["project"] = project
-            entries = self.knowledge_agent.search_all(**kwargs)
+            entries = []
+            if self._persistence_enabled:
+                try:
+                    entries = self.db.load_knowledge_parents(
+                        user_id=user_id, project=project or None,
+                        profile=profile, limit=5)
+                except Exception:
+                    logger.debug("memory_briefing: DB parent lookup failed", exc_info=True)
+            if not entries:
+                kwargs = {"user_id": user_id, "profile": profile}
+                if project:
+                    kwargs["project"] = project
+                raw_entries = self.knowledge_agent.search_all(**kwargs)
+                # Collapse chunks to their parent. Prefer chunk 0 when present;
+                # otherwise keep the first candidate. Without this, one long
+                # document can occupy every briefing slot with fragments.
+                by_parent: Dict[str, Dict[str, Any]] = {}
+                for entry in raw_entries:
+                    meta = entry.get("metadata") or {}
+                    parent = str(meta.get("parent_id") or entry.get("id") or "")
+                    if not parent:
+                        continue
+                    current = by_parent.get(parent)
+                    if current is None:
+                        by_parent[parent] = entry
+                        continue
+                    cur_meta = current.get("metadata") or {}
+                    if (meta.get("chunk_index") == 0
+                            and cur_meta.get("chunk_index") != 0):
+                        by_parent[parent] = entry
+                entries = list(by_parent.values())
 
             def _rank(entry: Dict[str, Any]):
                 meta = entry.get("metadata") or {}
@@ -1438,60 +1567,62 @@ class MainMemoryAgent:
         """Migrate a knowledge entry's cognitive_pos. See core.lifecycle.MemoryLifecycle."""
         return self.lifecycle.migrate_cognitive_pos(knowledge_id, freshness)
 
-    def store_reflection_knowledge(self, user_id: str, items: List[str]):
-        """Persist reflection-derived knowledge that _process_reflection merged.
+    def store_reflection_knowledge(self, user_id: str, items: List[str],
+                                   project: str = None, profile: str = None,
+                                   platform: str = None):
+        """Persist reflection-derived knowledge with the same scope/chunking path.
 
-        P1-12 (v1.2.16 audit): reflection key_insights / new_knowledge /
-        procedural_rules were added to the in-memory knowledge store only, so
-        they vanished on restart and (worse) those without an explicit owner
-        landed in the shared "default" tenant. Here they are written to SQLite
-        with the SAME tenant-scoped content hash that store() uses for regular
-        knowledge (kb_id = md5(f"{user_id}\\x00{content}")), which keeps the
-        reflections table as the event log and knowledge_memory as the durable
-        store — deduped across repeated reflections.
+        Reflection is not a special storage universe: it must respect the
+        project/profile it belongs to and use the same chunk/parent/FTS path as
+        regular knowledge. Old callers without scope fall back to the pending
+        reflection scope or the real default project/profile.
         """
         if not self._persistence_enabled or not self.db or not items:
             return
-        import hashlib
+        project = (project or getattr(self, "_pending_reflection_project", "")
+                   or "default")
+        profile = (profile or getattr(self, "_pending_reflection_profile", "")
+                   or "default")
+        platform = platform or getattr(self, "_pending_reflection_platform", "") or "reflection"
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        chunk_size = max(1, min(self._chunk_chars, self._max_content_chars))
         try:
-            with self.db._lock:
+            with self.db.transaction():
                 for item in items:
                     if not isinstance(item, str) or not item.strip():
                         continue
-                    content = item.strip()
-                    h = int(hashlib.md5(
-                        f"{user_id}\x00{content}".encode("utf-8")).hexdigest(), 16) % (2**63 - 1)
-                    kb_id = f"k:{h}"
-                    # Metro metadata mirrors store()'s knowledge path; reflection
-                    # knowledge is reasoned and currently-relevant by source.
-                    metadata = {
-                        "source": "reflection",
-                        "user_id": user_id,
-                        "domain": "insight",
-                        "epistemic_mode": self._resolve_epistemic("reflection"),
-                        "cognitive_pos": "nok",
-                        "created_at": now_str,
-                        "last_updated": now_str,
-                    }
-                    self.db._conn.execute(
-                        "INSERT INTO knowledge_memory "
-                        "(id, domain, content, metadata, user_id, project, "
-                        " profile, session_id, tags, created_at, updated_at, "
-                        " access_count, entry_type, language, last_access_at, "
-                        " origin_client, origin_platform) "
-                        "VALUES (?,?,?,?,?, 'default', 'default', '', '[]', "
-                        " ?, ?, 1, 'fact', '', ?, 'reflection', 'reflection') "
-                        "ON CONFLICT(id) DO UPDATE SET "
-                        " access_count = access_count + 1, "
-                        " last_access_at = excluded.last_access_at",
-                        (kb_id, "insight", content,
-                         json.dumps(metadata, ensure_ascii=False),
-                         user_id, now_str, now_str, now_str),
-                    )
-            self.db._maybe_commit()
-            # The new knowledge changes the known-corpus used by
-            # _detect_knowledge_evolution novelty checks; drop the cache.
+                    raw = item.strip()
+                    parent_id = "k:" + str(int(hashlib.md5(
+                        (f"{user_id}\x00{project}\x00{profile}\x00{raw}"
+                         ).encode("utf-8")).hexdigest(), 16) % (2**63 - 1))
+                    chunks = chunk_text(raw, max_len=chunk_size) or [raw]
+                    for ci, chunk in enumerate(chunks):
+                        cid = parent_id if ci == 0 else f"{parent_id}:c{ci}"
+                        metadata = {
+                            "source": "reflection",
+                            "user_id": user_id,
+                            "domain": "insight",
+                            "project": project,
+                            "profile": profile,
+                            "parent_id": parent_id,
+                            "chunk_index": ci,
+                            "chunk_total": len(chunks),
+                            "epistemic_mode": self._resolve_epistemic("reflection"),
+                            "cognitive_pos": "nok",
+                            "created_at": now_str,
+                            "last_updated": now_str,
+                        }
+                        self.db.save_knowledge(
+                            knowledge_id=cid, domain="insight", content=chunk,
+                            metadata=metadata, user_id=user_id,
+                            project=project, profile=profile,
+                            tags=["reflection"], language="",
+                            origin_platform=platform,
+                            origin_client="reflection",
+                            parent_id=parent_id, chunk_index=ci,
+                            chunk_total=len(chunks))
+                        self.knowledge_agent.add_document(
+                            chunk, dict(metadata), entry_id=cid)
             self._invalidate_core_term_cache()
         except Exception:
             logger.exception("store_reflection_knowledge failed")
@@ -1765,19 +1896,59 @@ class MainMemoryAgent:
                         c = msg.get("content", "")
                         if len(c) > len(best_content):
                             best_content = c
-                if best_content and len(best_content) > self._max_content_chars:
-                    logger.debug(
-                        "knowledge truncated: %d -> %d chars (storage.max_content_chars)",
-                        len(best_content), self._max_content_chars)
-                knowledge_content = (best_content[:self._max_content_chars]
-                                     if best_content else
-                                     (experience_summary or "Auto-extracted knowledge"))
+                raw_knowledge_content = (best_content if best_content else
+                                         (experience_summary or "Auto-extracted knowledge"))
+                knowledge_content = raw_knowledge_content
+                kb_chunks = []
+                parent_id = ""
+                if (extract_knowledge and raw_knowledge_content
+                        and raw_knowledge_content != "Auto-extracted knowledge"):
+                    # Parent ids are content-derived, so the tenant/project/
+                    # profile scope must be part of the seed. Without it, the
+                    # same content stored in project A would suppress the write
+                    # for project B (or leak across profiles) during dedup.
+                    parent_id = "k:" + str(int(hashlib.md5(
+                        (f"{user_id}\x00{project or 'default'}\x00"
+                         f"{profile or 'default'}\x00{raw_knowledge_content}"
+                         ).encode("utf-8")).hexdigest(), 16)
+                        % (2**63 - 1))
+                    chunk_size = max(1, min(self._chunk_chars, self._max_content_chars))
+                    chunks = chunk_text(raw_knowledge_content, max_len=chunk_size) or [raw_knowledge_content]
+                    for ci, chunk in enumerate(chunks):
+                        cid = parent_id if ci == 0 else f"{parent_id}:c{ci}"
+                        kb_chunks.append({"id": cid, "content": chunk,
+                                          "index": ci, "total": len(chunks)})
                 kb_id = None
                 kb_metadata = None
                 existing_kb = None
-                if extract_knowledge and knowledge_content and knowledge_content != "Auto-extracted knowledge":
+                if kb_chunks:
+                    # Legacy rows may predate scoped parent ids. Match exact
+                    # full content within the same tenant scope before the
+                    # parent-id check, then keep the normal chunk-path dedup.
                     existing_kb = self.db.search_knowledge_by_content(
-                        knowledge_content, user_id=user_id, profile=profile)
+                        raw_knowledge_content, user_id=user_id,
+                        profile=profile, project=project)
+                    # Legacy rows were stored truncated at the historical
+                    # content caps (v1.2.21: 2000, v1.2.22: 4000). For raw
+                    # content longer than that, neither the full-content hash
+                    # nor the new scoped parent id matches the old row. Check
+                    # the historical prefixes in the SAME scope so a re-store
+                    # cannot leave a truncated duplicate behind.
+                    if not existing_kb:
+                        seen_prefix = set()
+                        for plen in (self._max_content_chars, 4000, 2000):
+                            if plen in seen_prefix or plen >= len(raw_knowledge_content):
+                                continue
+                            seen_prefix.add(plen)
+                            existing_kb = self.db.search_knowledge_by_content(
+                                raw_knowledge_content[:plen], user_id=user_id,
+                                profile=profile, project=project)
+                            if existing_kb:
+                                break
+                    if not existing_kb:
+                        existing_kb = self.db.knowledge_parent_exists(
+                            parent_id, user_id=user_id, profile=profile,
+                            project=project)
                     # P3-2: Extract entities from content before persisting
                     kb_metadata = {"source": "task", "task_id": task_id, "user_id": user_id}
                     # v1.2.14 provenance: the full source envelope rides in the
@@ -1809,8 +1980,7 @@ class MainMemoryAgent:
                     # content md5 let user B's identical insert UPDATE over
                     # user A's row (user_id=excluded.user_id). The \x00
                     # separator avoids user/content boundary ambiguity.
-                    kb_id = "k:" + str(int(hashlib.md5(
-                        f"{user_id}\x00{knowledge_content}".encode("utf-8")).hexdigest(), 16) % (2**63 - 1))
+                    kb_id = None if existing_kb else kb_chunks[0]["id"]
                 exp_id = None
                 if exp_data:
                     # Deterministic id from summary hash — matches experience_agent._summary_index,
@@ -1828,24 +1998,28 @@ class MainMemoryAgent:
                 # the same reality: if the DB transaction then fails and rolls
                 # back, the in-memory row simply reflects that the task
                 # happened (and reload from DB pulls them together).
-                if extract_knowledge and kb_id and kb_metadata and not existing_kb:
-                    self.knowledge_agent.add_document(knowledge_content, {
-                        "source": "task", "task_id": task_id,
-                        "user_id": user_id, "domain": research_domain,
-                        "project": project, "session_id": session_id or "",
-                        "session_title": session_title, "tags": task_tags,
-                        "category": research_domain,
-                        # P8/A-M1 fix: tag in-memory knowledge with its profile
-                        # so knowledge_agent.search's profile filter isn't a
-                        # silent no-op until a reload. This mirrors the DB row,
-                        # closing the cross-profile in-memory leak.
-                        "profile": profile,
-                        # v1.2.14 provenance: keep the in-memory row consistent
-                        # with the DB origin_* columns and the metadata envelope.
-                        "origin_platform": origin_platform,
-                        "origin_client": origin_client_norm,
-                        "envelope": envelope,
-                    }, entry_id=kb_id)
+                if extract_knowledge and kb_chunks and kb_metadata and not existing_kb:
+                    for chunk in kb_chunks:
+                        chunk_meta = dict(kb_metadata)
+                        chunk_meta.update({
+                            "parent_id": parent_id,
+                            "chunk_index": chunk["index"],
+                            "chunk_total": chunk["total"],
+                        })
+                        self.knowledge_agent.add_document(chunk["content"], {
+                            "source": "task", "task_id": task_id,
+                            "user_id": user_id, "domain": research_domain,
+                            "project": project, "session_id": session_id or "",
+                            "session_title": session_title, "tags": task_tags,
+                            "category": research_domain,
+                            "profile": profile,
+                            "parent_id": parent_id,
+                            "chunk_index": chunk["index"],
+                            "chunk_total": chunk["total"],
+                            "origin_platform": origin_platform,
+                            "origin_client": origin_client_norm,
+                            "envelope": envelope,
+                        }, entry_id=chunk["id"])
                     # P-*: invalidate known-term cache after write so a new term is
                     # not re-misclassified as novel next time.
                     self._invalidate_core_term_cache(user_id)
@@ -1884,19 +2058,30 @@ profile=profile, language=lang,
                         project=project,
                         profile=profile,
                         origin_client=origin_client_norm)
-                    if extract_knowledge and kb_id and kb_metadata and not existing_kb:
-                        self.db.save_knowledge(
-                            knowledge_id=kb_id,
-                            domain=research_domain,
-                            content=knowledge_content,
-                            metadata=kb_metadata,
-                            project=project,
-                            session_id=session_id or "",
-                            session_title=session_title, tags=task_tags,
-                            profile=profile,
-                            user_id=user_id,
-                            language=lang,
-                            origin_platform=origin_platform, origin_client=origin_client_norm)
+                    if extract_knowledge and kb_chunks and kb_metadata and not existing_kb:
+                        for chunk in kb_chunks:
+                            chunk_meta = dict(kb_metadata)
+                            chunk_meta.update({
+                                "parent_id": parent_id,
+                                "chunk_index": chunk["index"],
+                                "chunk_total": chunk["total"],
+                            })
+                            self.db.save_knowledge(
+                                knowledge_id=chunk["id"],
+                                domain=research_domain,
+                                content=chunk["content"],
+                                metadata=chunk_meta,
+                                project=project,
+                                session_id=session_id or "",
+                                session_title=session_title, tags=task_tags,
+                                profile=profile,
+                                user_id=user_id,
+                                language=lang,
+                                origin_platform=origin_platform,
+                                origin_client=origin_client_norm,
+                                parent_id=parent_id,
+                                chunk_index=chunk["index"],
+                                chunk_total=chunk["total"])
                     if exp_data:
                         self.db.save_experience(user_id, exp_data["task_type"], success,
                                      exp_data["steps"],
@@ -1972,7 +2157,8 @@ profile=profile, language=lang, experience_id=exp_id,
             # O-3/O-4: Correction triggers immediate reflection; use adaptive batch otherwise
             if correction:
                 logger.info("Correction detected — triggering immediate reflection")
-                self._set_pending(user_id, profile, platform=platform)
+                self._set_pending(user_id, profile, platform=platform,
+                                  project=project)
                 with self._store_lock:
                     self._store_count.pop(user_id, None)
                 if platform != "hermes":
@@ -1983,7 +2169,8 @@ profile=profile, language=lang, experience_id=exp_id,
                     self._trigger_auto_reflection(
                         user_id, batch_size=self._get_adaptive_batch(user_id))
             else:
-                self._store_handle_reflection_trigger(user_id, platform, profile)
+                self._store_handle_reflection_trigger(
+                    user_id, platform, profile, project=project)
             self._update_memory_states(user_id)
             return True
 
@@ -2033,8 +2220,11 @@ profile=profile, language=lang, experience_id=exp_id,
             entry = self.knowledge_agent.store.get(memory_id)
             if entry is not None:
                 self.knowledge_agent._remove_from_index(memory_id)
+                _emeta = entry.metadata if isinstance(entry.metadata, dict) else {}
                 ch = self.knowledge_agent._tenant_content_hash(
-                    self.knowledge_agent._entry_uid(entry), entry.content)
+                    self.knowledge_agent._entry_uid(entry), entry.content,
+                    project=_emeta.get("project", ""),
+                    profile=_emeta.get("profile", ""))
                 self.knowledge_agent._content_index.pop(ch, None)
                 self.knowledge_agent.store.pop(memory_id, None)
         elif memory_type == "experience":
@@ -2134,7 +2324,7 @@ profile=profile, language=lang, experience_id=exp_id,
         return []
 
     def _store_handle_reflection_trigger(self, user_id: str, platform: str,
-                                        profile: str = None):
+                                        profile: str = None, project: str = None):
         """Extracted from store(): handle reflection scheduling with adaptive batch."""
         if not self._persistence_enabled:
             return
@@ -2149,7 +2339,8 @@ profile=profile, language=lang, experience_id=exp_id,
                     # user+profile (previously only a bare bool was set and
                     # main.py:202 could not supply the required user_id).
                     # P2-2 (v1.2.17): record the platform too.
-                    self._set_pending(user_id, profile, platform=platform)
+                    self._set_pending(user_id, profile, platform=platform,
+                                  project=project)
                 else:
                     # M2/P11: pass the DRAWN batch_size so _trigger_auto_reflection
                     # does not re-draw and possibly under-fetch below min_records.
@@ -2563,9 +2754,27 @@ profile=profile, language=lang, experience_id=exp_id,
                         profile_lines.append(f"- **{k}**: {v}\n")
                 profile_lines.append("\n")
             # Knowledge summary
-            all_kb = self.knowledge_agent.search_all(user_id=user_id, profile=profile)
+            # Governance/export reads must see the whole DB. The hot mirror is
+            # bounded and would silently hide older knowledge.
+            try:
+                all_kb = self.db.load_knowledge_records(
+                    user_id=user_id, profile=profile,
+                    parents_only=True, limit=15)
+                kb_total = self.db.count_knowledge_records(
+                    user_id=user_id, profile=profile, parents_only=True)
+                seen_ids = {kb.get("id") for kb in all_kb}
+                for kb in self.knowledge_agent.search_all(
+                        user_id=user_id, profile=profile):
+                    if kb.get("id") not in seen_ids:
+                        all_kb.append(kb)
+                kb_total = max(kb_total, len(all_kb))
+            except Exception:
+                logger.debug("Profile export DB query failed; using memory only",
+                             exc_info=True)
+                all_kb = self.knowledge_agent.search_all(user_id=user_id, profile=profile)
+                kb_total = len(all_kb)
             if all_kb:
-                profile_lines.append(f"## Knowledge ({len(all_kb)} entries)\n")
+                profile_lines.append(f"## Knowledge ({kb_total} entries)\n")
                 for kb in all_kb[:15]:
                     profile_lines.append(f"- {kb.get('content', '')[:120]}\n")
                 profile_lines.append("\n")
@@ -2656,6 +2865,12 @@ profile=profile, language=lang, experience_id=exp_id,
         """
         if not self._persistence_enabled or not self.knowledge_agent:
             return []
+        if self.db and getattr(self.db, "_conn", None):
+            try:
+                return self.db.get_hot_knowledge_topics(threshold, limit=10)
+            except Exception:
+                logger.debug("Hot-domain DB aggregation failed; using memory only",
+                             exc_info=True)
         counts: Dict[str, int] = {}
         for entry in list(self.knowledge_agent.store.values()):
             domain = entry.metadata.get("domain", "") or entry.metadata.get("category", "")
@@ -2678,7 +2893,13 @@ profile=profile, language=lang, experience_id=exp_id,
         flags = []
         if not self.db or not getattr(self.db, '_conn', None):
             return flags  # DB not connected
-        all_kb = self.knowledge_agent.search_all(user_id=user_id)
+        # Governance must see the whole corpus, not the bounded hot mirror.
+        # load_knowledge_parents returns one canonical row per parent document.
+        try:
+            all_kb = self.db.load_knowledge_parents(user_id=user_id, limit=50)
+        except Exception:
+            logger.debug("Flags DB query failed; using memory only", exc_info=True)
+            all_kb = self.knowledge_agent.search_all(user_id=user_id)[:50]
         # needs_verify: single-source knowledge without evolution links
         for kb in all_kb[:50]:
             # H-3 fix: use store API instead of reaching into private _conn
@@ -2689,18 +2910,16 @@ profile=profile, language=lang, experience_id=exp_id,
                     flags.append({"type": "needs_verify", "memory_type": "knowledge",
                                   "memory_id": kb["id"], "content": kb["content"][:120]})
         # contradiction: pairwise Jaccard scan
-        ids = list(self.knowledge_agent.store.keys())[:30]
-        for i in range(len(ids)):
-            for j in range(i + 1, min(i + 10, len(ids))):
-                a = self.knowledge_agent.store.get(ids[i])
-                b = self.knowledge_agent.store.get(ids[j])
-                if not a or not b:
-                    continue
-                sim = self._jaccard_similarity(a.content, b.content)
-                if sim > 0.7 and self._detect_contradiction(a.content, b.content):
+        scan = all_kb[:30]
+        for i in range(len(scan)):
+            for j in range(i + 1, min(i + 10, len(scan))):
+                a = scan[i]
+                b = scan[j]
+                sim = self._jaccard_similarity(a.get("content", ""), b.get("content", ""))
+                if sim > 0.7 and self._detect_contradiction(a.get("content", ""), b.get("content", "")):
                     flags.append({"type": "contradiction", "memory_type": "knowledge",
-                                  "memory_id": f"{ids[i]} vs {ids[j]}",
-                                  "content": f"{a.content[:50]} ... {b.content[:50]}"})
+                                  "memory_id": f"{a['id']} vs {b['id']}",
+                                  "content": f"{a.get('content', '')[:50]} ... {b.get('content', '')[:50]}"})
         return flags
 
     _CONTRADICT_POS = ["use", "choose", "select", "recommend", "best", "optimal", "采用", "使用", "推荐"]
@@ -2845,7 +3064,21 @@ profile=profile, language=lang, experience_id=exp_id,
         # stays within the requested profile (was exporting every profile).
         from .provenance import envelope_from_record, format_origin_line
         knowledge: list = []
-        for item in self.knowledge_agent.search_all(user_id=user_id, profile=profile):
+        # Full-export path: read every row/chunk from the DB (up to _load_limit)
+        # so content outside the bounded hot mirror is still archived.
+        try:
+            items = self.db.load_knowledge_records(
+                user_id=user_id, profile=profile, limit=self._load_limit)
+            seen_ids = {item.get("id") for item in items}
+            for mem in self.knowledge_agent.search_all(
+                    user_id=user_id, profile=profile):
+                if mem.get("id") not in seen_ids:
+                    items.append(mem)
+        except Exception:
+            logger.debug("Archive export DB query failed; using memory only",
+                         exc_info=True)
+            items = self.knowledge_agent.search_all(user_id=user_id, profile=profile)
+        for item in items:
             mode = item.get("metadata", {}).get("epistemic_mode", "")
             cog = item.get("metadata", {}).get("cognitive_pos", "")
             trust = item.get("metadata", {}).get("trust_score", 0.5)

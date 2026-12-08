@@ -24,6 +24,8 @@
 | `POST` | `/api/hooks/opencode` | OpenCode plugin endpoint (recall / briefing / store) |
 | `POST` | `/mcp` | MCP JSON-RPC endpoint (Streamable HTTP; notifications return an empty 202). Requires the same `X-API-Key` as `/api/*` when `server.api_key` or `ECHOMIND_API_KEY` is configured (open when neither is set) |
 | `GET` | `/health` | Health check |
+| `GET` | `/ready` | Readiness: 200 only when required tables and latest schema are present; 503 otherwise (v1.3.0) |
+| `GET` | `/metrics` | Prometheus text metrics: uptime, version, memory/FTS rows, DB bytes (v1.3.0) |
 
 > **Error semantics (v1.2.13+):** `DELETE /api/memory/{type}/{id}` returns **400** for an unknown memory type (previously 500). `/api/reflect` returns **429** when the per-user daily reflection limit is reached and **400** for a parse failure / low-confidence result — failed reflections refund their quota slot and never consume the daily limit.
 
@@ -46,6 +48,20 @@
 | `tags_match_all` | boolean | | false | True requires every tag to match (AND) |
 | `origin_platform` | string | | | Transport filter (mcp/http/hermes/cli) |
 | `origin_client` | string | | | Producing client filter (claude-code/opencode/...) |
+
+##### Retrieval evidence (v1.3.0)
+
+`POST /api/memory/retrieve`, MCP `echomind_retrieve` and Hermes prefetch also return an `evidence` block:
+
+| Field | Type | Meaning |
+|------|------|---------|
+| `sufficiency` | float | Deterministic 0–1 score: `0.50*coverage + 0.30*top_importance + 0.15*diversity + 0.05*confidence`; stale evidence is discounted |
+| `coverage` | float | Fraction of query content units found in supporting memory |
+| `abstain_recommended` | boolean | Advisory: `sufficiency < retrieval.evidence_threshold` (default 0.30) |
+| `reason` | string | `strong`, `low_coverage`, `no_match`, or `stale_conflict` |
+| `support_ids` | array | Up to 8 supporting memory IDs |
+
+This is an explainable heuristic, not a verifier. Clients should use it as an abstention hint, especially when no independent answer check exists.
 
 #### POST /api/memory/store
 | Parameter | Type | Required | Default | Description |
@@ -169,3 +185,10 @@ The MCP protocol exposes the following tools (via `POST /mcp` or `mcp_gateway.py
 | `echomind_query` | Structured provenance query by exact predicates: project, tags (OR/AND), origin_client/origin_platform, date range, memory type — no relevance scoring |
 | `echomind_delete` | Delete a memory entry |
 | `echomind_health` | Health check |
+
+### Readiness, metrics, and reindex (v1.3.0)
+
+- `GET /ready` reports `status`, table counts, missing required tables, schema version and `fts_enabled`; it returns **503** unless every required table exists at `LATEST_SCHEMA_VERSION`.
+- `GET /metrics` emits Prometheus text: `echomind_up`, `echomind_uptime_seconds`, `echomind_info{version}`, `echomind_memory_rows{table}`, `echomind_fts_rows`, and `echomind_db_bytes`.
+- Every response carries `X-Request-ID`. A valid client-supplied ID is echoed; otherwise a UUID is generated, and the ID is included in slow/error logs.
+- `echomind reindex --rechunk` (CLI) re-chunks legacy long rows without changing parent IDs; use `--dry-run` to preview. Existing rows are not auto-rechunked on upgrade.

@@ -6,8 +6,10 @@ from datetime import datetime, timezone
 # Support both direct run and import from core
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from core.memory_agent import MainMemoryAgent
+from core.chunking import chunk_text
+from core.storage.rows import _safe_json_loads
 
-ACTIONS = ("read", "write", "query")
+ACTIONS = ("read", "write", "query", "reindex")
 _EXPERIENCE_KEYS = ("location", "success", "summary")
 
 
@@ -16,6 +18,7 @@ def _usage():
     print("       echomind-cli query <user_id> [project_id] [--tags a,b] [--tags-all]")
     print("                          [--origin-client c] [--origin-platform p] [--profile p]")
     print("                          [--type t] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--limit n]")
+    print("       echomind-cli reindex [--rechunk] [--dry-run] [--limit n] [--chunk-chars n]")
 
 
 def _read(agent, user_id, project_id):
@@ -109,6 +112,166 @@ def _write(agent, user_id):
     print(json.dumps({"status": "written"}))
 
 
+def _reindex(agent, argv):
+    """Optional one-time re-chunk of legacy long knowledge rows.
+
+    Chunking applies to new writes automatically; this command is for existing
+    rows. It is deliberately opt-in (not run at startup) so a large DB cannot
+    block service boot.
+    """
+    do_rechunk = "--rechunk" in argv
+    dry_run = "--dry-run" in argv
+    # 0 means all eligible rows. The command is opt-in, and re-running it is
+    # safe because rows already carrying parent_id/chunk metadata are skipped.
+    limit = 0
+    chunk_chars = getattr(agent, "_chunk_chars", 1500)
+    try:
+        for i, a in enumerate(argv):
+            if a == "--limit" and i + 1 < len(argv):
+                limit = max(0, int(argv[i + 1]))
+            if a == "--chunk-chars" and i + 1 < len(argv):
+                chunk_chars = max(256, int(argv[i + 1]))
+    except (TypeError, ValueError):
+        result = {"status": "failed", "rows": 0, "chunks": 0,
+                  "failed": 0, "errors": [],
+                  "hint": "--limit/--chunk-chars must be integers"}
+        print(json.dumps(result))
+        return result
+    result = {"status": "noop", "rows": 0, "chunks": 0,
+              "chunk_chars": chunk_chars, "limit": limit,
+              "failed": 0, "errors": []}
+    if not do_rechunk:
+        result["hint"] = "pass --rechunk to split legacy long rows"
+        print(json.dumps(result))
+        return result
+    db = agent.db
+
+    def _chunk_plan(row):
+        content = row.get("content") or ""
+        if row.get("parent_id") not in (None, ""):
+            return None
+        if len(content) <= chunk_chars:
+            return None
+        chunks = chunk_text(content, max_len=chunk_chars)
+        return chunks if len(chunks) > 1 else None
+
+    sql = (
+        "SELECT id FROM knowledge_memory "
+        "WHERE (parent_id IS NULL OR parent_id = '') AND length(content) > ? "
+        "ORDER BY updated_at DESC")
+    params = [chunk_chars]
+    if limit:
+        sql += " LIMIT ?"
+        params.append(limit)
+    rows = db._conn.execute(sql, tuple(params)).fetchall()
+    changed = chunks_total = failed = 0
+    errors = []
+    for r in rows:
+        rid = r["id"]
+        if dry_run:
+            row = dict(db._conn.execute(
+                "SELECT * FROM knowledge_memory WHERE id=?", (rid,)).fetchone() or {})
+            chunks = _chunk_plan(row)
+            if not chunks:
+                continue
+            changed += 1
+            chunks_total += len(chunks)
+            continue
+        try:
+            with db.transaction():
+                fetched = db._conn.execute(
+                    "SELECT * FROM knowledge_memory WHERE id=?", (rid,)).fetchone()
+                if not fetched:
+                    continue
+                row = dict(fetched)
+                chunks = _chunk_plan(row)
+                if not chunks:
+                    continue
+                parent_id = row.get("id") or ""
+                if not parent_id:
+                    continue
+                base_meta = _safe_json_loads(row.get("metadata"), {})
+                if not isinstance(base_meta, dict):
+                    base_meta = {}
+                tags = _safe_json_loads(row.get("tags"), [])
+                if not isinstance(tags, list):
+                    tags = []
+                prereq = _safe_json_loads(row.get("prerequisites"), [])
+                if not isinstance(prereq, list):
+                    prereq = []
+
+                meta0 = dict(base_meta)
+                meta0.update({"parent_id": parent_id, "chunk_index": 0,
+                              "chunk_total": len(chunks)})
+                # Drop stale child chunks from a previous partial reindex and
+                # update the original row in place as c0 (preserving its
+                # timestamps/counters).
+                db._conn.execute(
+                    "DELETE FROM knowledge_memory WHERE parent_id=? AND id<>?",
+                    (parent_id, parent_id))
+                db._conn.execute(
+                    "UPDATE knowledge_memory SET content=?, metadata=?, "
+                    "parent_id=?, chunk_index=0, chunk_total=? WHERE id=?",
+                    (chunks[0], json.dumps(meta0, ensure_ascii=False),
+                     parent_id, len(chunks), parent_id))
+
+                trust = row.get("trust_score")
+                if trust is None:
+                    trust = 0.5
+                for ci in range(1, len(chunks)):
+                    cid = f"{parent_id}:c{ci}"
+                    meta = dict(base_meta)
+                    meta.update({"parent_id": parent_id, "chunk_index": ci,
+                                 "chunk_total": len(chunks)})
+                    db.save_knowledge(
+                        knowledge_id=cid, domain=row.get("domain") or "general",
+                        content=chunks[ci], metadata=meta,
+                        trust_score=trust,
+                        entry_type=row.get("entry_type") or "fact",
+                        prerequisites=prereq,
+                        output_template=row.get("output_template") or "",
+                        user_id=row.get("user_id") or "default",
+                        project=row.get("project") or "default",
+                        session_id=row.get("session_id") or "",
+                        session_title=row.get("session_title") or "",
+                        tags=tags, profile=row.get("profile") or "default",
+                        language=row.get("language") or "",
+                        origin_platform=row.get("origin_platform") or "",
+                        origin_client=row.get("origin_client") or "",
+                        parent_id=parent_id, chunk_index=ci,
+                        chunk_total=len(chunks))
+                    # save_knowledge refreshes updated_at/last_access_at and
+                    # increments access_count on conflict; restore the source
+                    # row's temporal signal so a reindex does not make old
+                    # knowledge look newly written/accessed.
+                    db._conn.execute(
+                        "UPDATE knowledge_memory SET created_at=?, updated_at=?, "
+                        "last_access_at=?, last_verified_at=?, half_life_days=?, "
+                        "access_count=0 WHERE id=?",
+                        (row.get("created_at"), row.get("updated_at"),
+                         row.get("last_access_at"), row.get("last_verified_at"),
+                         row.get("half_life_days"), cid))
+            changed += 1
+            chunks_total += len(chunks)
+        except Exception as exc:
+            failed += 1
+            if len(errors) < 10:
+                errors.append({"id": rid, "error": str(exc)})
+
+    if dry_run:
+        status = "dry-run"
+    elif failed == 0:
+        status = "ok"
+    elif changed:
+        status = "partial"
+    else:
+        status = "failed"
+    result.update(status=status, rows=changed,
+                  chunks=chunks_total, failed=failed, errors=errors)
+    print(json.dumps(result))
+    return result
+
+
 def _query(agent, argv):
     """Structured provenance query (v1.2.14): --project --tags --tags-all
     --origin-client --origin-platform --type --from --to --limit."""
@@ -177,6 +340,20 @@ def main():
 
     # P2-2 fix (v1.2.14 review): query takes <user_id> plus options — it must
     # not be gated behind the read/write 3-argument requirement.
+    if action == "reindex":
+        agent = MainMemoryAgent()
+        try:
+            agent.enable_persistence()
+            result = _reindex(agent, sys.argv[2:])
+        finally:
+            try:
+                agent.disable_persistence()
+            except Exception:
+                pass
+        if result.get("failed", 0) > 0:
+            sys.exit(1)
+        return
+
     if action == "query":
         if len(sys.argv) < 3:
             print("error: query requires <user_id>", file=sys.stderr)

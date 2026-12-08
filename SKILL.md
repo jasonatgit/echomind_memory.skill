@@ -1,6 +1,6 @@
 ---
 name: echomind-memory
-version: "1.2.22"
+version: "1.3.0"
 description: EchoMind Memory — AI 持久记忆系统。支持 Hermes、OpenCode、OpenClaw、Claude Code 等多平台。6 种记忆类型 + reflective agent + self-reflection (epistemic mode, provenance, self-diagnosis)。
 category: software-development
 platforms:
@@ -16,7 +16,7 @@ tags:
   - self-reflection
 ---
 
-# EchoMind Memory v1.2.22
+# EchoMind Memory v1.3.0
 
 ## 概述
 
@@ -44,6 +44,14 @@ v1.2.13+ 评分统一：五个权重维度驱动所有被排序来源——fresh
 每条记忆携带来源信封（envelope-v1）：传输方式（mcp/http/hermes/cli）+ 来源客户端（claude-code/opencode/...，MCP 从 `initialize` 的 `clientInfo.name` 自动推断）+ project + tags + 捕获时间。tags 支持调用方传入（优先）与自动主题抽取（兜底），检索按大小写不敏感的 OR/AND 组合过滤；markdown 归档与 MCP 检索输出均显示来源行（如 `[2026-09-19][mcp/claude-code][projA][代码习惯]`）。
 
 - **结构化查询**：`echomind_query`（MCP）/ `POST /api/memory/query` / `query_memory` 技能 / `echomind-cli query` —— 按 project、tags（OR/AND）、origin_client/origin_platform、日期区间（一天 = `date_from=date_to`）、memory_type 的精确组合过滤，无相关性评分。
+
+### 读路径、分块与证据（v1.3.0+）
+
+- **FTS5/BM25**：knowledge 从 SQLite FTS5 检索（user/project/profile 过滤、tag 下推、parent 去重）；`retrieval.engine=legacy` 可回退，中文走 DB n-gram LIKE。
+- **分块**：长知识先分块后存储（代码块保护），带 `parent_id/chunk_index/chunk_total`；旧 2k/4k 前缀去重。
+- **证据信号**：`retrieve` 返回 `evidence`（`sufficiency`/`coverage`/`abstain_recommended`/`reason`/`support_ids`），HTTP/MCP/Hermes 均暴露。
+- **性能/运维**：生命周期 sweep 移出热路径（按用户节流 + 批量 cognitive_pos）；生产 venv 冷启动中位 ~1.9s（目标 <2.5s；<1.5s 低于固定进程启动底噪）；`/ready`、`/metrics`、request-id；`echomind reindex --rechunk` 处理旧长文。
+- **Known gap**：OverAnswer 0.2778（SQuAD2 bench verifier 0.2121）vs 已接受目标 0.20；显式 known gap，v1.3.1 跟踪。
 
 ### Self-Reflective Agent (v1.1.0)
 

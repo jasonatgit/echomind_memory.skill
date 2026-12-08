@@ -24,6 +24,8 @@
 | `POST` | `/api/hooks/opencode` | OpenCode 插件端点（recall / briefing / store） |
 | `POST` | `/mcp` | MCP JSON-RPC 端点（远程；通知返回空 202）。配置 `server.api_key` 或 `ECHOMIND_API_KEY` 时与 `/api/*` 一样要求 `X-API-Key`（两者皆空时开放） |
 | `GET` | `/health` | 健康检查 |
+| `GET` | `/ready` | 就绪检查：必需表与最新 schema 齐全时 200，否则 503（v1.3.0） |
+| `GET` | `/metrics` | Prometheus 文本指标：uptime、版本、记忆/FTS 行数、DB 字节数（v1.3.0） |
 
 > **错误语义（v1.2.13+）：** `DELETE /api/memory/{type}/{id}` 对未知记忆类型返回 **400**（此前 500）。`/api/reflect` 在达到用户每日反思限额时返回 **429**，解析失败/低置信度返回 **400**——失败反思会退还配额槽位，不消耗每日限额。
 
@@ -48,6 +50,20 @@
 | `tags_match_all` | boolean | | false | 设为 true 要求全部标签命中（AND） |
 | `origin_platform` | string | | | 传输方式过滤（mcp/http/hermes/cli） |
 | `origin_client` | string | | | 来源客户端过滤（claude-code/opencode/...） |
+
+#### 检索证据信号（v1.3.0）
+
+`POST /api/memory/retrieve`、MCP `echomind_retrieve` 与 Hermes prefetch 额外返回 `evidence`：
+
+| 字段 | 类型 | 含义 |
+|------|------|------|
+| `sufficiency` | float | 确定性 0–1 分数：`0.50*coverage + 0.30*top_importance + 0.15*diversity + 0.05*confidence`；过期证据会折减 |
+| `coverage` | float | 查询内容单元在支撑记忆中的覆盖比例 |
+| `abstain_recommended` | boolean | 建议弃答：`sufficiency < retrieval.evidence_threshold`（默认 0.30） |
+| `reason` | string | `strong`、`low_coverage`、`no_match` 或 `stale_conflict` |
+| `support_ids` | array | 最多 8 条支撑记忆 ID |
+
+这是可解释启发式，不是 verifier。客户端应把它当作弃答提示，尤其在缺少独立答案校验时。
 
 ### POST /api/memory/store
 | 参数 | 类型 | 必填 | 默认 | 说明 |
@@ -169,3 +185,10 @@ MCP 协议暴露以下工具（经 `POST /mcp` 或 `mcp_gateway.py` stdio）：
 | `echomind_query` | 按精确谓词的结构化来源查询：project、tags（OR/AND）、origin_client/origin_platform、日期区间、记忆类型——无相关性评分 |
 | `echomind_delete` | 删除一条记忆 |
 | `echomind_health` | 健康检查 |
+
+### 就绪、指标与重建（v1.3.0）
+
+- `GET /ready` 返回 `status`、表数量、缺失的必需表、schema 版本与 `fts_enabled`；除非所有必需表存在且处于 `LATEST_SCHEMA_VERSION`，否则返回 **503**。
+- `GET /metrics` 输出 Prometheus 文本：`echomind_up`、`echomind_uptime_seconds`、`echomind_info{version}`、`echomind_memory_rows{table}`、`echomind_fts_rows`、`echomind_db_bytes`。
+- 所有响应带 `X-Request-ID`。合法的客户端 ID 原样返回，否则生成 UUID；慢请求/错误日志会带上该 ID。
+- `echomind reindex --rechunk`（CLI）对旧长文重新分块，保持 parent ID 不变；可用 `--dry-run` 预览。升级时不会自动重分块旧数据。

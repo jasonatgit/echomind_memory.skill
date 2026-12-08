@@ -66,6 +66,17 @@
 | **自适应反思批处理** | 基于周活跃度动态调整反思触发阈值 |
 | **Few-Shot 锚定** | 小样本快速构建记忆规范，提升记忆质量 |
 
+### 读路径、分块与证据（v1.3.0+）
+| 功能 | 说明 |
+|------|------|
+| **FTS5/BM25 检索** | 知识从 SQLite FTS5 查询，按 user/project/profile 过滤、tag 下推、parent 去重；`retrieval.engine=legacy` 可回退，中文走 DB n-gram LIKE |
+| **分块** | 长知识先分块后存储（代码块保护），带 `parent_id/chunk_index/chunk_total`；旧 2k/4k 前缀去重 |
+| **证据信号** | `retrieve` 返回 `evidence`（sufficiency/coverage/abstain_recommended/reason/support_ids）；HTTP、MCP、Hermes 与 Hermes prefetch 均暴露 |
+| **读路径性能** | 生命周期 sweep 移出热路径；BEIR p95 ~77ms、LOCOMO ~57ms、PerLTQA ~33ms；生产 venv startup 中位数 ~1.9s（目标 <2.5s；<1.5s 低于固定进程启动底噪） |
+| **运维** | `/ready`、`/metrics`、request-id；`echomind reindex --rechunk` 处理旧长文 |
+
+> **Known gap（v1.3.0）：** OverAnswer 产品 evidence 为 0.2778（SQuAD2 bench verifier 0.2121），高于已接受的 0.20 目标。这是显式 known gap，v1.3.1 跟踪，不是静默放宽阈值。FTS 目前覆盖 knowledge；experience/task 与 context 追加仍在 v1.3.x/v1.4 路线。
+
 ### 用户理解
 | 功能 | 说明 |
 |------|------|
@@ -118,6 +129,7 @@ EchoMind 记忆系统专门针对*科研方向*的记忆进行了优化，对查
 
 | 日期 | 标题 |
 |:-----|:------|
+| 2026-12 | [EchoMind v1.3.0：评测与质量体系如何逼出一次读路径重写](blog/echomind-v1.3-read-path-evidence-article.md) |
 | 2026-11 | 🔌[EchoMind × Hermes / Claude Code / OpenCode：让长期记忆自动流动](blog/echomind-client-integrations-article.md) |
 | 2026-10 | 🔁[EchoMind × Recuris：让记忆学会"归因"，而不只是"总结"](blog/echomind-recuris-absorption-article.md) |
 | 2026-08 | 🎯[ EchoMind： 集成 DSH 为长期记忆服务（MCP）— 实施报告](blog/echomind-dsh-mcp-integration-report.md) |
@@ -139,6 +151,8 @@ EchoMind 记忆系统专门针对*科研方向*的记忆进行了优化，对查
 
 | 版本 | 核心要点 |
 |:--------|:-----------|
+| v1.3.0 | *读路径、分块与证据：FTS5/BM25 DB 侧知识检索（作用域过滤 + legacy 回退）；parent/chunk 存储与旧数据去重；HTTP/MCP/Hermes 证据充分性/弃答信号；生命周期移出热路径（BEIR p95 ~77ms、生产 venv startup ~1.9s，目标 <2.5s）；/ready、/metrics、request-id、reindex --rechunk。Known gap：OverAnswer 0.2778（verifier 0.2121）vs 已接受 0.20。* |
+| v1.2.22 | *可配置镜像/加载/内容上限（20k/20k/4k）、控制标签注入加固、delete-user 确认、B1/B2 回归覆盖。* |
 | v1.2.21 | *Claude Code 与 OpenCode 自动记忆：fail-open Hook 端点（`/api/hooks/claude|opencode`）、Claude Code 插件（SessionStart 简报、逐提示召回、Stop/PreCompact/SessionEnd 幂等落库）、OpenCode V1/V2 双插件（注入召回 + session.idle 落库）、项目/用户来源映射、上下文块限长、集成文档。* |
 | v1.2.20 | *适配 Hermes v0.23.1（按 profile 隔离配置/LLM、MemoryProvider 子类、上下文线程、recall/identity 钩子、环境变量 API key、model.default/providers.* LLM 同步）+ 全量审计修复（全局知识召回、删除/清理同步内存、反思上限、任务状态/id、access_count/trust 回填、C2、db.path/pragmas、extract_knowledge 开关）+ 后续修复（CLI 偏好嵌套、trace 行不占上下文配额、配置热更新重建 LLM client、save_config 标量 db/0600、identity_signature 配置派生、RL 游标保留、_safe_bool、分数截断）。* |
 | v1.2.19 | *结构化检索 trace（迁移 v12）、组件归因反思（primary_owner/failure_type，双引擎统一）、fingerprint 门（零观测≠信号）、配对 bootstrap 门控知识更新（灰度默认关）。* |

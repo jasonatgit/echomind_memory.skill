@@ -22,7 +22,8 @@ from .rows import (  # noqa: E402
     _normalize_row, _safe_json_loads, _NULLABLE_TEXT_COLS, _JSON_DEFAULTS,
 )
 from .schema import (  # noqa: E402
-    SCHEMA_VERSION, _MIGRATIONS, _PROFILE_TABLES,
+    SCHEMA_VERSION, LATEST_SCHEMA_VERSION, REQUIRED_TABLES,
+    _MIGRATIONS, _PROFILE_TABLES,
     BASE_SCHEMA_SQL, PROFILE_INDEX_SQL, _LANG_TABLES,
 )
 
@@ -43,6 +44,256 @@ DB_PATH = DB_DIR / "memory.db"
 # constant (or make it configurable) only when in-memory agents must serve
 # >5000 records at once.
 _LOAD_LIMIT = 5000
+
+# Canonical stored timestamp shape (see _norm_ts).
+_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
+
+# FTS5's unicode61 tokenizer treats a contiguous Chinese phrase as one token.
+# These terms are intentionally local to the storage layer: they are the
+# English words that otherwise make an OR query match almost every row.
+_FTS_STOPWORDS = {
+    "the", "a", "an", "and", "or", "of", "to", "in", "on", "for", "with",
+    "is", "are", "was", "were", "be", "been", "being", "did", "do", "does",
+    "what", "which", "who", "whom", "when", "where", "why", "how", "much",
+    "many", "long", "this", "that", "these", "those", "it", "its", "my", "i",
+    "you", "your", "me", "we", "our", "they", "their", "he", "she", "his",
+    "her", "as", "at", "by", "from", "about", "into", "over", "after",
+    "before", "if", "then", "than", "not", "no", "can", "could", "would",
+    "should", "may", "might", "will", "just", "current", "currently",
+}
+
+
+def _fts_query_terms(query: str, limit: int = 12) -> List[str]:
+    """Return safe FTS terms, dropping stopwords and one-character noise."""
+    terms = []
+    for token in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]+",
+                            str(query or "").lower()):
+        if len(token) <= 1 or token in _FTS_STOPWORDS:
+            continue
+        if token not in terms:
+            terms.append(token)
+        if len(terms) >= limit:
+            break
+    return terms
+
+
+def _lexical_query_terms(query: str, limit: int = 32) -> List[str]:
+    """Extract ASCII words plus CJK 2-4 character grams for DB LIKE search.
+
+    CJK has no whitespace segmentation in normal Chinese prose. Using the whole
+    run as one LIKE pattern makes "如何配置FTS5" miss a row containing
+    "如何配置FTS5的方法"; overlapping grams provide bounded, deterministic
+    recall without an external tokenizer.
+    """
+    text = str(query or "").lower()
+    terms: List[str] = []
+
+    def add(term: str):
+        if len(term) <= 1 or term in _FTS_STOPWORDS:
+            return
+        if term not in terms:
+            terms.append(term)
+
+    for token in re.findall(r"[a-z0-9_]+", text):
+        add(token)
+
+    for run in re.findall(r"[\u4e00-\u9fff]+", text):
+        if len(run) <= 1:
+            continue
+        # Longer grams rank better; 2-grams keep recall when the user's wording
+        # differs by a character from the stored phrasing.
+        for size in (4, 3, 2):
+            if size > len(run):
+                continue
+            for i in range(len(run) - size + 1):
+                add(run[i:i + size])
+                if len(terms) >= limit:
+                    return terms
+    return terms[:limit]
+
+
+def _like_escape(value: str) -> str:
+    return (str(value).replace("\\", "\\\\")
+            .replace("%", "\\%").replace("_", "\\_"))
+
+
+def _norm_ts(value) -> str:
+    """Normalize a timestamp to the canonical ``YYYY-MM-DD HH:MM:SS`` form.
+
+    The schema's ``datetime('now')`` default and the ISO form produced by
+    ``datetime.isoformat()`` (``2026-12-01T10:00:00+00:00``) are not comparable
+    as strings: ``'T'`` (0x54) sorts above ``' '`` (0x20), so an older
+    ISO-written row sorts as if it were newer than a newer space-written row.
+    Every write path funnels through here so a single format is stored.
+    Values without a timezone are treated as UTC (the SQLite default).
+    Returns the input unchanged when it cannot be parsed, so a malformed
+    legacy value is preserved rather than silently replaced by "now".
+    """
+    if value is None or value == "":
+        return ""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        text = str(value).strip()
+        if not text:
+            return ""
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        except ValueError:
+            return text
+    if dt.tzinfo is not None:
+        dt = dt.astimezone(timezone.utc)
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _ts_sort_key(value) -> str:
+    """Sort key for a stored timestamp: canonical form, legacy-tolerant.
+
+    Unparseable values sort last on a descending sort (the lowest key) instead
+    of jumping ahead of real timestamps just because their first character
+    happens to be large. ``_norm_ts`` preserves the original text on purpose,
+    so parseability is re-checked here.
+    """
+    text = _norm_ts(value)
+    if not text or not _TS_RE.match(text):
+        return "0000-00-00 00:00:00"
+    return text
+
+
+def _lexical_relevance(content: str, terms: List[str]) -> tuple[float, int]:
+    """Return (0.5..1.0 relevance, hit count) for a LIKE candidate."""
+    text = str(content or "").lower()
+    hits = sum(1 for term in terms if term in text)
+    coverage = hits / max(1, len(terms))
+    return round(0.5 + 0.5 * coverage, 4), hits
+
+
+def _fts_relevance(rank: float) -> float:
+    """Map FTS5 bm25 rank to a monotonic 0.5..1.0 relevance.
+
+    bm25() returns negative values and a larger magnitude means a better match.
+    The 0.5 floor keeps FTS candidates comparable with the legacy agent's
+    relevance range while preserving the BM25 ordering.
+    """
+    magnitude = abs(float(rank or 0.0))
+    return round(0.5 + 0.5 * (magnitude / (1.0 + magnitude)), 6)
+
+
+def _knowledge_scope_where(user_id: str = None, project: str = None,
+                           profile: str = None, prefix: str = ""):
+    """Build the shared tenant/project/profile predicate for knowledge rows.
+
+    ``default`` is the real default project/profile, not a shared bucket.
+    NULL and empty values remain legacy-compatible for rows written before the
+    columns were introduced. The only implicit sharing is the global-default
+    user, matching the legacy knowledge agent.
+    """
+    def col(name: str) -> str:
+        return f"{prefix}.{name}" if prefix else name
+
+    where: List[str] = []
+    params: List[Any] = []
+    # P1-7 (v1.3.0 audit): the predicates used to be written as OR-chains
+    # (`user_id = ? OR user_id = 'default'`, `project = ? OR project IS NULL
+    # OR project = ''`). SQLite can only use a leading column of an index for
+    # an OR-chain, so every scoped read fell back to idx_knowledge_user plus a
+    # full sort. `IN` over a normalized value is the same set — the
+    # differential test covers NULL/''/'default' combinations — and is
+    # seekable by the expression index created in migration 15.
+    if user_id is not None:
+        where.append(f"{col('user_id')} IN (?, 'default')")
+        params.append(user_id)
+    if project is not None:
+        where.append(f"COALESCE({col('project')}, '') IN (?, '')")
+        params.append(project)
+    if profile is not None:
+        where.append(f"COALESCE({col('profile')}, '') IN (?, '')")
+        params.append(profile)
+    return where, params
+
+
+def _tag_filter_sql(tags: List[str], tags_match_all: bool = False,
+                    column: str = "tags"):
+    """Return an exact, case-insensitive JSON-array tag predicate and params.
+
+    Filtering in SQL before LIMIT prevents a sparse tag from being starved by
+    the candidate window. ``json_valid`` keeps malformed legacy values from
+    aborting the query; they simply do not match, as in the Python filter.
+    """
+    values = [t.strip() for t in (tags or [])
+              if isinstance(t, str) and t.strip()]
+    if not values:
+        return "", []
+    clauses = []
+    for _ in values:
+        clauses.append(
+            f"(CASE WHEN json_valid({column}) THEN EXISTS ("
+            f"SELECT 1 FROM json_each({column}) "
+            "WHERE LOWER(CAST(json_each.value AS TEXT)) = LOWER(?)) "
+            "ELSE 0 END)")
+    joiner = " AND " if tags_match_all else " OR "
+    return "(" + joiner.join(clauses) + ")", values
+
+
+def _knowledge_row_to_record(row) -> Dict:
+    """Normalize a knowledge_memory row into the agent-shaped record.
+
+    Column-backed fields are authoritative; metadata defaults are only filled
+    with ``setdefault`` so an existing metadata value still wins. This keeps
+    FTS and legacy loads returning the same shape (profile/project/session/
+    origin/tags/trust/domain), which is required for filters and scoring.
+    """
+    r = _normalize_row(row)
+    meta = _safe_json_loads(r.get("metadata"), {})
+    if not isinstance(meta, dict):
+        meta = {}
+    else:
+        meta = dict(meta)
+    prerequisites = _safe_json_loads(r.get("prerequisites"), [])
+    if not isinstance(prerequisites, list):
+        prerequisites = []
+    tags = _safe_json_loads(r.get("tags"), [])
+    if not isinstance(tags, list):
+        tags = []
+
+    trust = r.get("trust_score")
+    trust = 0.5 if trust is None else trust
+
+    meta.setdefault("id", r.get("id", ""))
+    meta.setdefault("project", r.get("project", "default"))
+    meta.setdefault("profile", r.get("profile", "default"))
+    meta.setdefault("session_id", r.get("session_id", ""))
+    meta.setdefault("session_title", r.get("session_title", ""))
+    meta.setdefault("tags", tags)
+    meta.setdefault("entry_type", r.get("entry_type", "fact"))
+    meta.setdefault("prerequisites", prerequisites)
+    meta.setdefault("output_template", r.get("output_template", ""))
+    meta.setdefault("origin_platform", r.get("origin_platform", ""))
+    meta.setdefault("origin_client", r.get("origin_client", ""))
+    meta.setdefault("parent_id", r.get("parent_id", ""))
+    meta.setdefault("chunk_index", r.get("chunk_index"))
+    meta.setdefault("chunk_total", r.get("chunk_total"))
+    meta.setdefault("access_count", r.get("access_count") or 0)
+    meta.setdefault("trust_score", trust)
+    if "category" not in meta and "domain" in r:
+        meta["category"] = r["domain"]
+
+    record = dict(r)
+    record.update({
+        "metadata": meta,
+        "prerequisites": prerequisites,
+        "tags": tags,
+        "project": r.get("project", "default"),
+        "profile": r.get("profile", "default"),
+        "domain": r.get("domain") or "",
+        "trust_score": trust,
+        "session_id": r.get("session_id", ""),
+        "session_title": r.get("session_title", ""),
+        "origin_platform": r.get("origin_platform", ""),
+        "origin_client": r.get("origin_client", ""),
+    })
+    return record
+
 
 # _MIGRATIONS / _PROFILE_TABLES / SCHEMA_VERSION now live in core/storage/schema.py
 # and are imported at the top of this module.
@@ -115,12 +366,27 @@ class SqliteStore:
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self._conn: Optional[sqlite3.Connection] = None
         self._lock: Optional[threading.RLock] = None
+        # Batch state is per-thread: `transaction()` used to flip a process-wide
+        # flag, so a concurrent writer on the shared connection had its commit
+        # deferred into (and lost with) another thread's batch.
+        self._batch_state = threading.local()
         self._batch_active = False
         # Optional ``db.pragmas`` list from config (e.g. "cache_size=-64000").
         # Applied after the built-in defaults in connect(); entries that do not
         # look like a plain PRAGMA key[=value] are skipped (no SQL injection
         # surface from a config file).
         self._pragmas = [p for p in (pragmas or []) if isinstance(p, str)]
+        self._fts_enabled = False
+        self._wal_enabled = True
+
+    @property
+    def _batch_active(self) -> bool:
+        """True only while *this* thread is inside ``transaction()``."""
+        return bool(getattr(self._batch_state, "active", False))
+
+    @_batch_active.setter
+    def _batch_active(self, value: bool):
+        self._batch_state.active = bool(value)
 
     def connect(self):
         self._conn = sqlite3.connect(self.db_path, check_same_thread=False)
@@ -130,7 +396,23 @@ class SqliteStore:
             self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         except sqlite3.OperationalError:
             pass
-        self._conn.execute("PRAGMA journal_mode=WAL")
+        # WAL is not available on every filesystem (e.g. some network mounts);
+        # silently degrading would remove the concurrency guarantees that the
+        # rest of this class relies on, so surface it instead of ignoring it.
+        try:
+            mode_row = self._conn.execute("PRAGMA journal_mode=WAL").fetchone()
+            mode = (mode_row[0] if mode_row else "") or ""
+            if str(mode).lower() != "wal":
+                logger.warning(
+                    "journal_mode=WAL not applied (got %r); concurrent read/write "
+                    "behaviour will be degraded on this filesystem", mode,
+                )
+                self._wal_enabled = False
+            else:
+                self._wal_enabled = True
+        except sqlite3.Error as e:
+            logger.warning("journal_mode=WAL failed: %s", e)
+            self._wal_enabled = False
         self._conn.execute("PRAGMA busy_timeout=10000")
         self._conn.execute("PRAGMA synchronous=NORMAL")
         self._conn.execute("PRAGMA foreign_keys=ON")
@@ -182,6 +464,121 @@ class SqliteStore:
         # Note: _run_schema_migrations() intentionally OUTSIDE the lock to avoid
         # deadlock — it manages its own transaction with BEGIN IMMEDIATE.
         self._run_schema_migrations()
+        self._ensure_knowledge_fts()
+
+    def _ensure_knowledge_fts(self):
+        """Create the FTS5 index/triggers if SQLite supports FTS5.
+
+        The product keeps a legacy path, so an FTS5-less SQLite build is not
+        fatal: `search_knowledge_fts` falls back and the engine can run with
+        `retrieval.engine=legacy`.
+        """
+        if not self._conn:
+            return
+        try:
+            with self._lock:
+                # DROP + CREATE + trigger swap is one unit: without an explicit
+                # transaction a crash in the middle leaves triggers pointing at
+                # a table that no longer exists. Roll back to the previous
+                # (working) index instead of leaving a half-built one.
+                self._conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                try:
+                    self._build_knowledge_fts()
+                except Exception:
+                    self._conn.rollback()
+                    raise
+                self._conn.commit()
+            self._fts_enabled = True
+            logger.info("Knowledge FTS5 index ready")
+        except sqlite3.DatabaseError as e:
+            self._fts_enabled = False
+            logger.warning("FTS5 unavailable; knowledge retrieval will use legacy path: %s", e)
+
+    def _build_knowledge_fts(self):
+        """Create/repair the FTS5 index and triggers (caller owns the txn)."""
+        if not self._conn:
+            return
+        fts_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master "
+            "WHERE type='table' AND name='knowledge_fts'"
+        ).fetchone()
+        fts_sql = (fts_row[0] if fts_row else "") or ""
+        force_rebuild = bool(
+            fts_row and "content='knowledge_memory'" not in
+            fts_sql.replace(" ", "").replace('"', "'"))
+        if force_rebuild:
+            # Migrate the old content-duplicating FTS table to an
+            # external-content index. Content now lives once, in
+            # knowledge_memory, and the FTS table stores only terms.
+            self._conn.execute("DROP TABLE knowledge_fts")
+        self._conn.execute(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS knowledge_fts USING fts5("
+            "content, id UNINDEXED, user_id UNINDEXED, project UNINDEXED, "
+            "profile UNINDEXED, tags UNINDEXED, "
+            "content='knowledge_memory', content_rowid='rowid', "
+            "tokenize='unicode61 remove_diacritics 2')"
+        )
+        # Recreate triggers as a unit so an index migrated from the
+        # legacy content-copy layout uses external-content delete
+        # semantics and cannot leave stale terms behind.
+        for trigger in ("knowledge_fts_ai", "knowledge_fts_ad",
+                        "knowledge_fts_au"):
+            self._conn.execute(f"DROP TRIGGER IF EXISTS {trigger}")
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS knowledge_fts_ai AFTER INSERT ON knowledge_memory BEGIN "
+            "INSERT INTO knowledge_fts(rowid, id, content, user_id, project, profile, tags) "
+            "VALUES (new.rowid, new.id, new.content, new.user_id, new.project, new.profile, new.tags); END"
+        )
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS knowledge_fts_ad AFTER DELETE ON knowledge_memory BEGIN "
+            "INSERT INTO knowledge_fts(knowledge_fts, rowid, id, content, user_id, project, profile, tags) "
+            "VALUES ('delete', old.rowid, old.id, old.content, old.user_id, old.project, old.profile, old.tags); END"
+        )
+        # P2 (v1.3.0 audit): the update trigger used to fire on ANY column of
+        # knowledge_memory, including the metadata-only json_set that the
+        # lifecycle passes write on every recall (cognitive_pos, trust, etc.).
+        # Each of those re-indexed a row whose indexed terms had not changed:
+        # two INSERTs into the FTS index per row, per retrieve. UPDATE OF names
+        # the indexed columns and the WHEN clause drops writes that leave them
+        # equal, so a metadata-only update now costs nothing. `IS NOT` is used
+        # instead of `<>` because it compares NULLs as equal.
+        self._conn.execute(
+            "CREATE TRIGGER IF NOT EXISTS knowledge_fts_au "
+            "AFTER UPDATE OF content, id, user_id, project, profile, tags ON knowledge_memory "
+            "WHEN old.content IS NOT new.content "
+            "OR old.id IS NOT new.id "
+            "OR old.user_id IS NOT new.user_id "
+            "OR old.project IS NOT new.project "
+            "OR old.profile IS NOT new.profile "
+            "OR old.tags IS NOT new.tags "
+            "BEGIN "
+            "INSERT INTO knowledge_fts(knowledge_fts, rowid, id, content, user_id, project, profile, tags) "
+            "VALUES ('delete', old.rowid, old.id, old.content, old.user_id, old.project, old.profile, old.tags); "
+            "INSERT INTO knowledge_fts(rowid, id, content, user_id, project, profile, tags) "
+            "VALUES (new.rowid, new.id, new.content, new.user_id, new.project, new.profile, new.tags); END"
+        )
+        # Rebuild only when the FTS docsize shadow table differs from
+        # the content table, or a source row has no indexed terms.
+        # For external-content FTS, ``count(*) FROM knowledge_fts``
+        # reads through to knowledge_memory and therefore cannot detect
+        # a missing index row. The docsize table is the index-side
+        # source of truth and catches both count drift and rowid churn.
+        fts_n = self._conn.execute(
+            "SELECT count(*) FROM knowledge_fts_docsize").fetchone()[0]
+        km_n = self._conn.execute(
+            "SELECT count(*) FROM knowledge_memory").fetchone()[0]
+        needs_rebuild = force_rebuild or fts_n != km_n
+        if not needs_rebuild and km_n:
+            missing = self._conn.execute(
+                "SELECT 1 FROM knowledge_memory k "
+                "LEFT JOIN knowledge_fts_docsize d ON d.id = k.rowid "
+                "WHERE d.id IS NULL LIMIT 1"
+            ).fetchone()
+            needs_rebuild = missing is not None
+        if needs_rebuild:
+            self._conn.execute(
+                "INSERT INTO knowledge_fts(knowledge_fts) VALUES('rebuild')")
+
 
     def _run_schema_migrations(self):
         """Apply incremental schema migrations beyond SCHEMA_VERSION.
@@ -230,12 +627,19 @@ class SqliteStore:
         """Context manager for atomic batch writes.
 
         Usage: with store.transaction(): store.save_user(...); store.save_task(...)
-        Uses BEGIN IMMEDIATE to acquire write lock upfront. While batch-active,
-        save_* methods defer auto-commit so the batch is atomic (rollback on error).
+        Uses BEGIN IMMEDIATE to acquire write lock upfront. The process-wide
+        connection is shared between threads (``check_same_thread=False``), so the
+        instance lock is held for the WHOLE transaction: readers on other threads
+        block until COMMIT/ROLLBACK instead of observing uncommitted rows, and a
+        concurrent writer can no longer have its commit deferred into this batch
+        (which used to lose it when this batch rolled back).
         """
         def _set_batch(on):
             self._batch_active = on
-        return _TransactionContext(self._conn, self._lock, _set_batch)
+        return _TransactionContext(
+            self._conn, self._lock, _set_batch,
+            batch_getter=lambda: self._batch_active,
+        )
 
     def _maybe_commit(self):
         """Commit unless an outer batch transaction is active.
@@ -372,13 +776,18 @@ class SqliteStore:
                 f"DB migration to schema v{SCHEMA_VERSION} failed: {e}"
             ) from e
     @_require_conn
-    def load_all(self) -> Dict[str, Any]:
+    def load_all(self, hot_knowledge_limit: int = None,
+                 hot_context_limit: int = None) -> Dict[str, Any]:
         raw = {
             "users": self.load_users(),
             "tasks": self.load_tasks(),
             "experiences": self.load_experiences(),
-            "contexts": self.load_contexts(),
-            "knowledge": self.load_knowledge(),
+            "contexts": self.load_contexts(
+                limit=hot_context_limit,
+                warn_truncation=hot_context_limit is None),
+            "knowledge": self.load_knowledge(
+                limit=hot_knowledge_limit,
+                warn_truncation=hot_knowledge_limit is None),
             "research_papers": self.load_research_papers(),
             "research_notes": self.load_research_notes(),
         }
@@ -391,9 +800,14 @@ class SqliteStore:
 
     @_require_conn
     def load_users(self) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM user_memory ORDER BY last_updated DESC LIMIT ?",
-            (self._load_limit,)).fetchall()
+        # Read paths take the same lock as writers: the connection is shared
+        # across threads, and an unlocked read can observe the half-applied
+        # state of another thread's batch (or trip SQLite's
+        # "recursive use of cursors").
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM user_memory ORDER BY last_updated DESC LIMIT ?",
+                (self._load_limit,)).fetchall()
         if len(rows) >= self._load_limit:
             logger.warning("load_users: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], {} if k in ('preferences', 'habits') else []) if k in ('preferences','habits','history') else r[k])
@@ -401,9 +815,10 @@ class SqliteStore:
 
     @_require_conn
     def load_tasks(self) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM task_memory ORDER BY updated_at DESC LIMIT ?",
-            (self._load_limit,)).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM task_memory ORDER BY updated_at DESC LIMIT ?",
+                (self._load_limit,)).fetchall()
         if len(rows) >= self._load_limit:
             logger.warning("load_tasks: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], {'steps': [], 'metadata': {}, 'tags': []}[k]) if k in ('steps','metadata','tags') else r[k])
@@ -411,33 +826,39 @@ class SqliteStore:
 
     @_require_conn
     def load_experiences(self) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM experience_memory ORDER BY created_at DESC LIMIT ?",
-            (self._load_limit,)).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM experience_memory ORDER BY created_at DESC LIMIT ?",
+                (self._load_limit,)).fetchall()
         if len(rows) >= self._load_limit:
             logger.warning("load_experiences: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
         return [{k: (_safe_json_loads(r[k], [] if k == 'steps_sequence' else []) if k in ('steps_sequence','tags') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
     @_require_conn
-    def load_contexts(self) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM context_memory ORDER BY updated_at DESC LIMIT ?",
-            (self._load_limit,)).fetchall()
-        if len(rows) >= self._load_limit:
-            logger.warning("load_contexts: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
+    def load_contexts(self, limit: int = None,
+                      warn_truncation: bool = True) -> List[Dict]:
+        lim = int(limit or self._load_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM context_memory ORDER BY updated_at DESC LIMIT ?",
+                (lim,)).fetchall()
+        if warn_truncation and len(rows) >= lim:
+            logger.warning("load_contexts: truncated at LIMIT=%d (more rows in DB)", lim)
         return [{k: (_safe_json_loads(r[k], []) if k == 'messages' else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
     @_require_conn
-    def load_knowledge(self) -> List[Dict]:
-        rows = self._conn.execute(
-            "SELECT * FROM knowledge_memory ORDER BY updated_at DESC LIMIT ?",
-            (self._load_limit,)).fetchall()
-        if len(rows) >= self._load_limit:
-            logger.warning("load_knowledge: truncated at LIMIT=%d (more rows in DB)", self._load_limit)
-        return [{k: (_safe_json_loads(r[k], {'metadata': {}, 'prerequisites': [], 'tags': []}[k]) if k in ('metadata','prerequisites','tags') else r[k])
-                 for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
+    def load_knowledge(self, limit: int = None,
+                       warn_truncation: bool = True) -> List[Dict]:
+        lim = int(limit or self._load_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM knowledge_memory ORDER BY updated_at DESC LIMIT ?",
+                (lim,)).fetchall()
+        if warn_truncation and len(rows) >= lim:
+            logger.warning("load_knowledge: truncated at LIMIT=%d (more rows in DB)", lim)
+        return [_knowledge_row_to_record(r) for r in rows]
 
     @_require_conn
     def load_research_papers(self, domain: str = None, project: str = None,
@@ -454,14 +875,16 @@ class SqliteStore:
             where.append("user_id=?")
             params.append(user_id)
         w = " WHERE " + " AND ".join(where) if where else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM research_papers{w} ORDER BY importance_score DESC LIMIT ?",
-            params + [limit]).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM research_papers{w} ORDER BY importance_score DESC LIMIT ?",
+                params + [limit]).fetchall()
         return [{k: (_safe_json_loads(r[k], [] if k in ('authors','keywords','key_points') else {}) if k in ('authors','keywords','key_points','metadata') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
     @_require_conn
-    def load_research_notes(self, user_id: str = None, project: str = None) -> List[Dict]:
+    def load_research_notes(self, user_id: str = None, project: str = None,
+                            limit: int = None) -> List[Dict]:
         where = []
         params = []
         if user_id:
@@ -471,8 +894,12 @@ class SqliteStore:
             where.append("project=?")
             params.append(project)
         w = " WHERE " + " AND ".join(where) if where else ""
-        rows = self._conn.execute(
-            f"SELECT * FROM research_notes{w} ORDER BY updated_at DESC").fetchall()
+        # Every other loader is bounded; this one used to read the whole table.
+        lim = int(limit or self._load_limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM research_notes{w} ORDER BY updated_at DESC LIMIT ?",
+                params + [lim]).fetchall()
         return [{k: (_safe_json_loads(r[k], []) if k in ('linked_papers','tags') else r[k])
                  for k in r.keys()} for r in (_normalize_row(r) or r for r in rows)]
 
@@ -588,10 +1015,14 @@ class SqliteStore:
             self._maybe_commit()
 
     def _get_user_raw(self, user_id: str, profile: str = "default") -> Dict:
-        row = self._conn.execute(
-            "SELECT * FROM user_memory WHERE user_id = ? AND profile = ?",
-            (user_id, profile)
-        ).fetchone()
+        # P1-7 (v1.3.0 audit): the connection is shared between threads; a read
+        # taken without the lock can observe a half-applied batch or raise
+        # "recursive use of cursors not allowed".
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM user_memory WHERE user_id = ? AND profile = ?",
+                (user_id, profile)
+            ).fetchone()
         if not row: return {}
         result = {k: row[k] for k in row.keys()}
         for k in ('preferences', 'habits', 'history'):
@@ -727,14 +1158,14 @@ class SqliteStore:
     @_require_conn
     def search_knowledge_by_content(self, content: str,
                                     user_id: str = None,
-                                    profile: str = None):
+                                    profile: str = None,
+                                    project: str = None):
         """Find an existing knowledge row by exact content.
 
-        Isolation (audit P1-1): when user_id/profile are supplied the lookup is
-        scoped to that tenant, so one user's dedup can never key off (or skip
-        writing because of) another user's/profiles's row. Callers that omit
-        them keep the legacy global behaviour, but the only production caller
-        (memory_agent.store) now passes both.
+        Isolation (audit P1-1): when user_id/profile/project are supplied the
+        lookup is scoped to that tenant, so one user's dedup can never key off
+        (or skip writing because of) another user's/profile's/project's row.
+        Callers that omit them keep the legacy global behaviour.
         """
         sql = "SELECT id, content FROM knowledge_memory WHERE content = ?"
         params: list = [content]
@@ -744,12 +1175,336 @@ class SqliteStore:
         if profile is not None:
             sql += " AND profile = ?"
             params.append(profile)
+        if project is not None:
+            sql += " AND project = ?"
+            params.append(project)
         sql += " LIMIT 1"
         with self._lock:
             row = self._conn.execute(sql, tuple(params)).fetchone()
             if row:
                 return dict(row)
             return None
+
+    @_require_conn
+    def knowledge_parent_exists(self, parent_id: str, user_id: str = None,
+                                profile: str = None, project: str = None) -> bool:
+        """Return whether this parent already exists in the same scope.
+
+        A parent id is content-derived. The scope must therefore participate in
+        the existence check: the same user/content in two projects or profiles
+        is two independent documents and must not suppress the second write.
+        """
+        if not parent_id:
+            return False
+        sql = "SELECT 1 FROM knowledge_memory WHERE (parent_id = ? OR id = ?)"
+        params = [parent_id, parent_id]
+        if user_id is not None:
+            sql += " AND user_id = ?"
+            params.append(user_id)
+        if profile is not None:
+            sql += " AND profile = ?"
+            params.append(profile)
+        if project is not None:
+            sql += " AND project = ?"
+            params.append(project)
+        sql += " LIMIT 1"
+        with self._lock:
+            return bool(self._conn.execute(sql, tuple(params)).fetchone())
+
+    @_require_conn
+    def search_knowledge_fts(self, query: str, user_id: str = None,
+                             project: str = None, profile: str = None,
+                             tags: List[str] = None,
+                             tags_match_all: bool = False,
+                             limit: int = 5) -> List[Dict]:
+        """DB-side knowledge candidates via FTS5/BM25.
+
+        Returns the legacy agent-shaped dicts so the existing scoring/diversity
+        layer can consume them unchanged. If FTS5 is unavailable or the query
+        has no usable tokens, returns [] (caller falls back to legacy).
+        """
+        if not self._fts_enabled:
+            return []
+        tokens = _fts_query_terms(query)
+        if not tokens:
+            return []
+        match = " OR ".join(f'"{t}"' for t in tokens)
+        sql = ("SELECT k.*, bm25(knowledge_fts) AS rank "
+               "FROM knowledge_fts f JOIN knowledge_memory k ON k.rowid = f.rowid "
+               "WHERE knowledge_fts MATCH ?")
+        params: list = [match]
+        scope, scope_params = _knowledge_scope_where(
+            user_id, project, profile, prefix="f")
+        for clause in scope:
+            sql += " AND " + clause
+        params.extend(scope_params)
+        tag_clause, tag_params = _tag_filter_sql(
+            tags, tags_match_all, column="k.tags")
+        if tag_clause:
+            sql += " AND " + tag_clause
+            params.extend(tag_params)
+        sql += " ORDER BY rank LIMIT ?"
+        # Exact tag pushdown happens before LIMIT. The remaining multiplier
+        # only absorbs parent deduplication after the SQL window is fetched.
+        candidate_limit = (max(int(limit) * 8, 40) if tags
+                           else max(int(limit) * 4, 20))
+        params.append(candidate_limit)
+        try:
+            with self._lock:
+                rows = self._conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.DatabaseError as e:
+            logger.warning("FTS query failed, falling back to legacy: %s", e)
+            return []
+        out = []
+        seen_parents = set()
+        wanted = [t.casefold() for t in (tags or [])]
+        for r in rows:
+            row = _knowledge_row_to_record(dict(r))
+            row_tags = row.get("tags") or []
+            row_tags_cf = [str(t).casefold() for t in row_tags]
+            if wanted:
+                matched = (all(t in row_tags_cf for t in wanted)
+                           if tags_match_all else any(t in row_tags_cf for t in wanted))
+                if not matched:
+                    continue
+            meta = row.get("metadata") or {}
+            rank = float(row.get("rank") or 0.0)
+            parent = str(meta.get("parent_id") or row.get("parent_id") or row.get("id", ""))
+            if parent and parent in seen_parents:
+                continue
+            seen_parents.add(parent)
+            # Keep BM25 ordering while landing in the same 0.5..1.0 range as
+            # the legacy lexical scorer.
+            row["relevance"] = _fts_relevance(rank)
+            row["last_updated"] = row.get("updated_at", "")
+            row["epistemic_mode"] = meta.get("epistemic_mode", "")
+            row["epistemic_detail"] = meta.get("epistemic_detail", "")
+            row["cognitive_pos"] = meta.get("cognitive_pos", "")
+            out.append(row)
+            if len(out) >= limit:
+                break
+        return out
+
+    @_require_conn
+    def search_knowledge_like(self, query: str, user_id: str = None,
+                              project: str = None, profile: str = None,
+                              tags: List[str] = None,
+                              tags_match_all: bool = False,
+                              limit: int = 5) -> List[Dict]:
+        """DB-side lexical fallback for CJK and FTS-miss queries.
+
+        Unlike the legacy fallback, this searches the complete table rather
+        than the intentionally truncated hot-cache mirror. Scoping follows the
+        legacy agent semantics: the requested user plus the global-default user,
+        and exact project/profile values (NULL/empty remain legacy-compatible).
+        """
+        terms = _lexical_query_terms(query)
+        if not terms:
+            return []
+
+        patterns = [f"%{_like_escape(t)}%" for t in terms]
+        # Score in SQL over the whole scoped table, not over a recency window.
+        # The previous ORDER BY updated_at DESC LIMIT 60 could drop an old row
+        # that matched many query terms in favour of newer rows that matched
+        # only the minimum. That is the same silent-recall failure the DB-side
+        # path exists to remove.
+        score_clause = " + ".join(
+            "CASE WHEN content LIKE ? ESCAPE '\\' THEN 1 ELSE 0 END"
+            for _ in terms)
+        # P1-7 (v1.3.0 audit): the LIKE predicates used to be evaluated twice —
+        # once in score_clause and once in an additional WHERE OR-chain over the
+        # same columns with the same patterns. `lexical_hits >= minimum_hits`
+        # (minimum_hits >= 1) is already true only for rows that match at least
+        # one term, so the OR-chain removed nothing; it just doubled the number
+        # of leading-wildcard scans. A differential run over 40k rows returned
+        # identical result sets and cut the fallback cost by ~27%.
+        params: list = list(patterns)
+        # Reuse the shared scope builder so this path gets the same normalized
+        # predicates (and the same expression index) as every other scoped read.
+        # It also removes the bare `WHERE ` that appeared when no scope argument
+        # was supplied: scope 1=1 keeps the SQL well-formed in that case.
+        scope_where, scope_params = _knowledge_scope_where(user_id, project, profile)
+        where_clauses: List[str] = list(scope_where)
+        params.extend(scope_params)
+        tag_clause, tag_params = _tag_filter_sql(tags, tags_match_all)
+        if tag_clause:
+            where_clauses.append(tag_clause)
+            params.extend(tag_params)
+        where_sql = " AND ".join(where_clauses) or "1=1"
+        # Exact tag pushdown happens before LIMIT; leave room for parent dedup.
+        candidate_limit = max(int(limit) * 12, 60)
+        minimum_hits = 1 if len(terms) <= 2 else 2
+        sql = (
+            f"WITH candidates AS (SELECT *, ({score_clause}) AS lexical_hits "
+            f"FROM knowledge_memory WHERE {where_sql}) "
+            "SELECT * FROM candidates WHERE lexical_hits >= ? "
+            "ORDER BY lexical_hits DESC, updated_at DESC LIMIT ?")
+        params.extend((minimum_hits, candidate_limit))
+        try:
+            with self._lock:
+                rows = self._conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.DatabaseError as e:
+            logger.warning("Lexical knowledge query failed, falling back: %s", e)
+            return []
+
+        wanted = [t.casefold() for t in (tags or [])]
+        ranked = []
+        seen_parents = set()
+        for r in rows:
+            row = _knowledge_row_to_record(dict(r))
+            relevance, hits = _lexical_relevance(row.get("content"), terms)
+            if hits < minimum_hits:
+                continue
+            row_tags_cf = [str(t).casefold() for t in (row.get("tags") or [])]
+            if wanted:
+                matched = (all(t in row_tags_cf for t in wanted)
+                           if tags_match_all else any(t in row_tags_cf for t in wanted))
+                if not matched:
+                    continue
+            meta = row.get("metadata") or {}
+            parent = str(meta.get("parent_id") or row.get("parent_id")
+                         or row.get("id", ""))
+            if parent and parent in seen_parents:
+                continue
+            seen_parents.add(parent)
+            row["relevance"] = relevance
+            row["last_updated"] = row.get("updated_at", "")
+            row["epistemic_mode"] = meta.get("epistemic_mode", "")
+            row["epistemic_detail"] = meta.get("epistemic_detail", "")
+            row["cognitive_pos"] = meta.get("cognitive_pos", "")
+            ranked.append((hits, str(row.get("updated_at") or ""), row))
+
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in ranked[:limit]]
+
+    @_require_conn
+    def load_knowledge_parents(self, user_id: str = None,
+                               project: str = None, profile: str = None,
+                               limit: int = 5) -> List[Dict]:
+        """Load one canonical row per knowledge parent for session briefing.
+
+        Chunk 0 keeps the parent id, while child chunks carry ``id:cN``. Querying
+        only parent/unchunked rows prevents several chunks of one document from
+        occupying multiple briefing slots. Ranking mirrors memory_briefing's
+        historical cognitive/trust preference, with a plain-recency fallback for
+        databases where JSON extraction is unavailable.
+        """
+        where = ["(parent_id IS NULL OR parent_id = '' OR id = parent_id)"]
+        params: list = []
+        # Same normalized scope predicate as the shared builder; the parent
+        # column predicate stays first because it is the most selective.
+        scope_where, scope_params = _knowledge_scope_where(user_id, project, profile)
+        where.extend(scope_where)
+        params.extend(scope_params)
+        base = "SELECT * FROM knowledge_memory WHERE " + " AND ".join(where)
+        sql = (
+            base
+            + " ORDER BY CASE WHEN json_extract(metadata, '$.cognitive_pos') = 'nok' "
+              "THEN 0 ELSE 1 END, "
+              "COALESCE(CAST(json_extract(metadata, '$.trust_score') AS REAL), "
+              "trust_score, 0.5) DESC, updated_at DESC LIMIT ?"
+        )
+        try:
+            with self._lock:
+                rows = self._conn.execute(sql, tuple(params + [max(1, int(limit))])).fetchall()
+        except sqlite3.OperationalError:
+            # A malformed metadata JSON value can make json_extract fail. Use a
+            # bounded recency fallback instead of dropping the briefing.
+            try:
+                with self._lock:
+                    rows = self._conn.execute(
+                        base + " ORDER BY updated_at DESC LIMIT ?",
+                        tuple(params + [max(1, int(limit))])).fetchall()
+            except sqlite3.OperationalError as e:
+                logger.warning("Knowledge parent briefing query failed: %s", e)
+                return []
+        return [_knowledge_row_to_record(r) for r in rows]
+
+    def _knowledge_records_where(self, user_id: str = None,
+                                 project: str = None, profile: str = None,
+                                 domain: str = None,
+                                 parents_only: bool = False):
+        where, params = _knowledge_scope_where(user_id, project, profile)
+        if domain:
+            # Keep parity with the legacy agent, which treats metadata.category
+            # as the domain when present.
+            where.append(
+                "(domain = ? OR (CASE WHEN json_valid(metadata) "
+                "THEN json_extract(metadata, '$.category') ELSE '' END) = ?)")
+            params.extend([domain, domain])
+        if parents_only:
+            where.append("(parent_id IS NULL OR parent_id = '' OR id = parent_id)")
+        return where, params
+
+    @_require_conn
+    def load_knowledge_records(self, user_id: str = None,
+                               project: str = None, profile: str = None,
+                               domain: str = None, limit: int = None,
+                               parents_only: bool = False) -> List[Dict]:
+        """Load scoped knowledge rows from the full DB, not the hot mirror.
+
+        Governance/export callers use this instead of ``knowledge_agent.store``
+        so data outside the FTS hot-cache window remains visible. Scope follows
+        the legacy tenant semantics; ``default`` project/profile are exact
+        values, not shared buckets.
+        """
+        where, params = self._knowledge_records_where(
+            user_id, project, profile, domain, parents_only)
+        sql = "SELECT * FROM knowledge_memory"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY updated_at DESC LIMIT ?"
+        lim = max(1, int(limit or self._load_limit))
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params + [lim])).fetchall()
+        return [_knowledge_row_to_record(r) for r in rows]
+
+    @_require_conn
+    def count_knowledge_records(self, user_id: str = None,
+                                project: str = None, profile: str = None,
+                                domain: str = None,
+                                parents_only: bool = False) -> int:
+        """Count scoped knowledge rows (or parents) across the full table."""
+        where, params = self._knowledge_records_where(
+            user_id, project, profile, domain, parents_only)
+        sql = "SELECT COUNT(*) AS cnt FROM knowledge_memory"
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        with self._lock:
+            row = self._conn.execute(sql, tuple(params)).fetchone()
+        return int(row["cnt"]) if row else 0
+
+    @_require_conn
+    def get_hot_knowledge_topics(self, threshold: int = 3,
+                                 limit: int = 10) -> List[str]:
+        """Aggregate hot domains/tags across the complete knowledge table."""
+        threshold = max(1, int(threshold))
+        counts: Dict[str, int] = {}
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT domain, COUNT(*) AS cnt FROM knowledge_memory "
+                "WHERE domain IS NOT NULL AND domain NOT IN ('', 'general') "
+                "GROUP BY domain HAVING COUNT(*) >= ?",
+                (threshold,)).fetchall()
+            for row in rows:
+                counts[str(row["domain"])] = int(row["cnt"])
+            try:
+                tag_rows = self._conn.execute(
+                    "SELECT MIN(CAST(j.value AS TEXT)) AS tag, COUNT(*) AS cnt "
+                    "FROM knowledge_memory k, json_each("
+                    "CASE WHEN json_valid(k.tags) THEN k.tags ELSE '[]' END) j "
+                    "WHERE j.type = 'text' AND CAST(j.value AS TEXT) <> '' "
+                    "GROUP BY LOWER(CAST(j.value AS TEXT)) "
+                    "HAVING COUNT(*) >= ?",
+                    (threshold,)).fetchall()
+                for row in tag_rows:
+                    counts[f"_tag:{row['tag']}"] = int(row["cnt"])
+            except sqlite3.OperationalError:
+                # Domain aggregation remains useful if JSON1 is unavailable.
+                pass
+        hot = [topic for topic, count in counts.items() if count >= threshold]
+        hot.sort(key=lambda topic: (-counts[topic], topic))
+        return hot[:max(1, int(limit))]
 
     @_require_conn
     def get_knowledge_content(self, user_id: str, domain: str = "",
@@ -827,20 +1582,47 @@ class SqliteStore:
                        project: str = "default", session_id: str = "",
                        session_title: str = "", tags: List = None,
                        profile: str = "default", language: str = "",
-                       origin_platform: str = None, origin_client: str = None):
+                       origin_platform: str = None, origin_client: str = None,
+                       parent_id: str = "", chunk_index: int = 0,
+                       chunk_total: int = 1):
         with self._lock:
             _acc = 0
+            _acc_explicit = 0
             _m = metadata or {}
             if isinstance(_m, dict):
                 _raw_acc = _m.get("access_count", 0)
-                if isinstance(_raw_acc, (int, float)):
+                if isinstance(_raw_acc, (int, float)) and int(_raw_acc) > 0:
                     _acc = int(_raw_acc)
-            self._conn.execute("""
+                    _acc_explicit = 1
+            # Ownership guard: `id` is the global primary key, so replaying the
+            # same id under a different user/project used to silently rewrite
+            # the original row's project/tags and leave user_id pointing at the
+            # previous owner — a cross-tenant data drift. Detect it here and
+            # refuse instead (the ON CONFLICT WHERE clause below is the second
+            # line of defence for a concurrent writer in another process).
+            _existing = self._conn.execute(
+                "SELECT user_id, content FROM knowledge_memory WHERE id=?",
+                (knowledge_id,)).fetchone()
+            if _existing is not None and _existing["user_id"] != user_id:
+                raise ValueError(
+                    f"knowledge id {knowledge_id!r} belongs to user "
+                    f"{_existing['user_id']!r}; refusing overwrite by "
+                    f"{user_id!r}"
+                )
+            # An access bump means "this memory was used again". A re-write of
+            # identical content is not a use, so only count real changes; an
+            # explicit metadata value wins outright.
+            _content_changed = 1 if (
+                _existing is not None
+                and (_existing["content"] or "") != (content or "")
+            ) else 0
+            cursor = self._conn.execute("""
                 INSERT INTO knowledge_memory (id, domain, content, metadata, trust_score,
                     entry_type, prerequisites, output_template, user_id, project, profile,
                     session_id, session_title, tags, language, access_count,
-                    origin_platform, origin_client, updated_at, last_access_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                    origin_platform, origin_client, parent_id, chunk_index, chunk_total,
+                    updated_at, last_access_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
                 ON CONFLICT(id) DO UPDATE SET
                     content=excluded.content, metadata=excluded.metadata,
                     trust_score=excluded.trust_score, domain=excluded.domain,
@@ -852,14 +1634,29 @@ class SqliteStore:
                     output_template=excluded.output_template,
                     origin_platform=excluded.origin_platform,
                     origin_client=excluded.origin_client,
-                    access_count=knowledge_memory.access_count + 1,
+                    parent_id=excluded.parent_id,
+                    chunk_index=excluded.chunk_index,
+                    chunk_total=excluded.chunk_total,
+                    access_count=CASE
+                        WHEN ? = 1 THEN MAX(knowledge_memory.access_count, ?)
+                        WHEN ? = 1 THEN knowledge_memory.access_count + 1
+                        ELSE knowledge_memory.access_count
+                    END,
                     updated_at=datetime('now'),
                     last_access_at=datetime('now')
+                WHERE knowledge_memory.user_id = excluded.user_id
             """, (knowledge_id, domain, content, json.dumps(metadata or {}), trust_score,
                   entry_type, json.dumps(prerequisites or []), output_template,
                   user_id, project, profile, session_id, session_title,
                   json.dumps(tags or []), language, _acc,
-                  origin_platform or "", origin_client or ""))
+                  origin_platform or "", origin_client or "",
+                  parent_id or "", int(chunk_index), int(chunk_total),
+                  _acc_explicit, _acc, _content_changed))
+            if cursor.rowcount == 0:
+                raise ValueError(
+                    f"knowledge id {knowledge_id!r} is owned by another user; "
+                    f"update refused"
+                )
             self._maybe_commit()
 
     @with_retry_on_busy()
@@ -945,12 +1742,12 @@ class SqliteStore:
             safe_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             where += " AND messages LIKE ? ESCAPE '\\'"
             params.append(f"%{safe_query}%")
-        rows = self._conn.execute(
-            f"SELECT * FROM context_memory {where} ORDER BY updated_at DESC LIMIT ?",
-            params + [limit]).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT * FROM context_memory {where} ORDER BY updated_at DESC LIMIT ?",
+                params + [limit]).fetchall()
         return [{k: (_safe_json_loads(r[k], []) if k == "messages" else r[k])
                  for k in r.keys()} for r in rows]
-
     @_require_conn
     def context_exists(self, session_id: str) -> bool:
         """True when a context row already exists for this (stable) session key.
@@ -990,15 +1787,16 @@ class SqliteStore:
 
     @_require_conn
     def load_rl_weights(self, user_id: str, profile: str = None) -> Optional[Dict[str, float]]:
-        if profile:
-            row = self._conn.execute(
-                "SELECT preferences FROM user_memory WHERE user_id = ? AND profile = ?",
-                (user_id, profile),
-            ).fetchone()
-        else:
-            row = self._conn.execute(
-                "SELECT preferences FROM user_memory WHERE user_id = ?", (user_id,)
-            ).fetchone()
+        with self._lock:
+            if profile:
+                row = self._conn.execute(
+                    "SELECT preferences FROM user_memory WHERE user_id = ? AND profile = ?",
+                    (user_id, profile),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT preferences FROM user_memory WHERE user_id = ?", (user_id,)
+                ).fetchone()
         if row:
             try:
                 prefs = json.loads(row["preferences"])
@@ -1054,12 +1852,13 @@ class SqliteStore:
     def _get_recent_session_count(self, user_id: str, days: int = 7) -> int:
         """Count distinct sessions for a user in the last N days."""
         try:
-            cursor = self._conn.execute(
-                "SELECT COUNT(DISTINCT session_id) FROM session_transcripts "
-                "WHERE user_id=? AND julianday(created_at) >= julianday(datetime('now', ?))",
-                (user_id, f"-{days} days")
-            )
-            return cursor.fetchone()[0]
+            with self._lock:
+                cursor = self._conn.execute(
+                    "SELECT COUNT(DISTINCT session_id) FROM session_transcripts "
+                    "WHERE user_id=? AND julianday(created_at) >= julianday(datetime('now', ?))",
+                    (user_id, f"-{days} days")
+                )
+                return cursor.fetchone()[0]
         except Exception:
             return 0
 
@@ -1081,7 +1880,8 @@ class SqliteStore:
         params += [f"%{safe_query}%", f"%{safe_query}%"]
         sql += f" ORDER BY updated_at DESC LIMIT ?"
         params.append(limit)
-        rows = self._conn.execute(sql, params).fetchall()
+        with self._lock:
+            rows = self._conn.execute(sql, params).fetchall()
         return [dict(r) for r in rows]
 
     # ── Reflection ───────────────────────────────────────
@@ -1132,7 +1932,7 @@ class SqliteStore:
                     json.dumps(ref.get("forget_suggestions", [])),
                     ref.get("confidence", 0.0),
                     json.dumps(_meta),
-                    data.get("created_at", datetime.now(timezone.utc).isoformat()),
+                    _norm_ts(data.get("created_at")) or _norm_ts(datetime.now(timezone.utc)),
                 ),
             )
             self._maybe_commit()
@@ -1223,12 +2023,13 @@ class SqliteStore:
         if profile:
             where += " AND profile=?"
             params.append(profile)
-        rows = self._conn.execute(
-            f"SELECT id, user_id, title, status, steps, created_at, project, tags, session_id, profile "
-            f"FROM task_memory WHERE {where} ORDER BY created_at DESC LIMIT ?",
-            params + [count],
-        ).fetchall()
-        records = [dict(r) for r in rows]
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT id, user_id, title, status, steps, created_at, project, tags, session_id, profile "
+                f"FROM task_memory WHERE {where} ORDER BY created_at DESC LIMIT ?",
+                params + [count],
+            ).fetchall()
+            records = [dict(r) for r in rows]
         # Enrich with content summary from experience_memory for reflection engine
         # M-R8 fix: batch all session lookups into a single WHERE ... IN query
         # instead of one query per record (N+1). Same (user, session) → summary
@@ -1237,12 +2038,13 @@ class SqliteStore:
         exp_by_sid = {}
         if sids:
             placeholders = ",".join("?" * len(sids))
-            exp_rows = self._conn.execute(
-                f"SELECT session_id, summary FROM experience_memory "
-                f"WHERE user_id=? AND session_id IN ({placeholders}) "
-                f"ORDER BY created_at DESC, id ASC",
-                [user_id] + sids,
-            ).fetchall()
+            with self._lock:
+                exp_rows = self._conn.execute(
+                    f"SELECT session_id, summary FROM experience_memory "
+                    f"WHERE user_id=? AND session_id IN ({placeholders}) "
+                    f"ORDER BY created_at DESC, id ASC",
+                    [user_id] + sids,
+                ).fetchall()
             for er in exp_rows:
                 # P10 fix: previous code had no ORDER BY, so which row "won" the
                 # map overwrite was unspecified (whichever SQLite returned last).
@@ -1287,13 +2089,21 @@ class SqliteStore:
             cache = self._column_cache = {}
         if table in cache:
             return cache[table]
-        try:
-            rows = self._conn.execute(
-                f"PRAGMA table_info({table})").fetchall()
-            cols = {r[1] for r in rows}
-        except sqlite3.Error:
-            cols = set()
-        cache[table] = cols
+        # P1-7 (v1.3.0 audit): the cache dict and the connection are both
+        # shared between threads — take the lock so a PRAGMA never interleaves
+        # with another thread's statement, and so two threads cannot race on
+        # the cache write. The lock is re-entrant, so callers that already
+        # hold it (query_memory) are unaffected.
+        with self._lock:
+            if table in cache:
+                return cache[table]
+            try:
+                rows = self._conn.execute(
+                    f"PRAGMA table_info({table})").fetchall()
+                cols = {r[1] for r in rows}
+            except sqlite3.Error:
+                cols = set()
+            cache[table] = cols
         return cols
 
     def _query_rows(self, type_name: str, table: str, captured_col: str,
@@ -1458,7 +2268,7 @@ class SqliteStore:
                     # A table without the origin columns (pre-migration) is
                     # skipped rather than failing the whole query.
                     continue
-        merged.sort(key=lambda r: str(r.get("created_at", "")), reverse=True)
+        merged.sort(key=lambda r: _ts_sort_key(r.get("created_at", "")), reverse=True)
         return merged[:limit]
 
     # ── Delete operations ──────────────────────────────────
@@ -1568,7 +2378,10 @@ class SqliteStore:
             id_col = "session_id"
         elif memory_type == "transcript":
             id_col = "session_id"
-        with self._lock:
+        # P1-7 (v1.3.0 audit): row delete + cascade were committed together
+        # only by luck (two statements, one commit). One transaction makes the
+        # lifecycle/evolution cascade inseparable from the row it describes.
+        with self.transaction():
             cursor = self._conn.execute(
                 f"DELETE FROM {table} WHERE {id_col}=?", (memory_id,)
             )
@@ -1577,7 +2390,6 @@ class SqliteStore:
             self._delete_memory_states(memory_type, [memory_id])
             if memory_type == "knowledge":
                 self._delete_evolution_edges([memory_id])
-            self._maybe_commit()
             return deleted
 
     @with_retry_on_busy()
@@ -1632,7 +2444,10 @@ class SqliteStore:
                 params = (user_id, profile)
             return tuple(r[0] for r in self._conn.execute(sql, params).fetchall())
 
-        with self._lock:
+        # P1-7 (v1.3.0 audit): same atomicity defect as delete_expired — the
+        # nine table deletes and their cascades committed piecemeal, so a
+        # mid-way failure left a user's data half-erased. One transaction now.
+        with self.transaction():
             # 1. Collect ids to cascade before deleting anything.
             knowledge_ids = _ids("knowledge_memory")
             state_ids = {
@@ -1687,7 +2502,7 @@ class SqliteStore:
             except sqlite3.OperationalError:
                 results["reflection_daily_count"] = 0
 
-            self._maybe_commit()
+            # transaction() commits on clean exit / rolls back on error.
         return results
 
     @_require_conn
@@ -1729,7 +2544,15 @@ class SqliteStore:
             "reflections": "id",
             "session_transcripts": "session_id",
         }
-        with self._lock:
+        # P1-7 (v1.3.0 audit): the main-row deletes plus the lifecycle /
+        # evolution / archive cascades below were committed piecemeal, so a
+        # failure halfway (a locked table, a malformed id, a crashed process)
+        # left the user with a partially swept database and lifecycle counters
+        # that no longer matched. The whole sweep is one transaction now:
+        # either every expired row and its cascade lands, or nothing does.
+        # `transaction()` is re-entrant per thread, so an outer batch still
+        # owns the commit; here it is the outermost.
+        with self.transaction():
             for key, days in ttl_config.items():
                 if days <= 0:
                     continue
@@ -1767,8 +2590,15 @@ class SqliteStore:
                     return "julianday(datetime('now', ?1))"
 
                 def _expired(expr: str) -> str:
+                    # P1-7 (v1.3.0 audit): an unparseable timestamp used to
+                    # count as expired, i.e. one malformed value (legacy
+                    # garbage, a truncated ISO string, a hand-edited row) meant
+                    # the row was HARD DELETED on the next TTL sweep — silent,
+                    # unrecoverable data loss caused by a parse failure. Now
+                    # only a timestamp that parses AND dates before the cutoff
+                    # is expired; unparseable rows are kept and reported.
                     j = f"julianday({expr})"
-                    return f"({j} IS NULL OR {j} < {_cutoff_expr()})"
+                    return f"({j} IS NOT NULL AND {j} < {_cutoff_expr()})"
 
                 if "last_access_at" in cols and has_ts:
                     where_sql = (
@@ -1843,7 +2673,9 @@ class SqliteStore:
             if evolution_ids:
                 self._delete_evolution_edges(evolution_ids)
 
-            self._maybe_commit()
+            # transaction() commits on clean exit / rolls back on error; the
+            # former explicit _maybe_commit() here is what made the sweep
+            # non-atomic.
         return results
 
     def close(self):
@@ -1873,16 +2705,43 @@ class SqliteStore:
 
     # ── Schema diagnostics ──────────────────────────────────────
 
+    @_require_conn
+    def get_schema_version(self) -> int:
+        """Return the applied schema version from PRAGMA user_version."""
+        # P1-7 (v1.3.0 audit): read under the lock like every other access to
+        # the shared connection.
+        with self._lock:
+            row = self._conn.execute("PRAGMA user_version").fetchone()
+        return int(row[0]) if row else 0
+
+    @_require_conn
+    def get_table_names(self) -> List[str]:
+        """Return product tables, excluding SQLite internals and FTS shadows."""
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
+                "AND name NOT LIKE 'knowledge_fts%' ORDER BY name"
+            ).fetchall()
+        return [str(row[0]) for row in rows]
+
     def check_migration_status(self) -> Dict[str, Any]:
         """Diagnostics: check migration status for debugging and reports"""
         if not self._conn:
             return {"schema_version": None, "tables": {}, "error": "not connected"}
+        # P1-7 (v1.3.0 audit): this runs several statements across multiple
+        # tables; without the lock a concurrent writer could interleave and the
+        # report would mix rows from different batches.
+        with self._lock:
+            return self._check_migration_status_locked()
+
+    def _check_migration_status_locked(self) -> Dict[str, Any]:
         current_version = self._conn.execute(
             "PRAGMA user_version"
         ).fetchone()[0]
         result = {
             "schema_version": current_version,
-            "latest_version": SCHEMA_VERSION,
+            "latest_version": LATEST_SCHEMA_VERSION,
             "tables": {},
         }
         for table in _PROFILE_TABLES:
@@ -1939,36 +2798,40 @@ class SqliteStore:
         UNIQUE(memory_type, memory_id) guarantees at most one row,
         so no ORDER BY/LIMIT is needed.
         """
-        row = self._conn.execute(
-            "SELECT state FROM memory_states WHERE memory_type=? AND memory_id=?",
-            (memory_type, memory_id)
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state FROM memory_states WHERE memory_type=? AND memory_id=?",
+                (memory_type, memory_id)
+            ).fetchone()
         return row["state"] if row else "active"
 
     @_require_conn
     def get_memory_stats(self) -> Dict[str, Any]:
         """Aggregate memory counts by type and state for the health report."""
         stats = {}
-        for mem_type in ("knowledge", "experience", "task", "context", "user", "paper"):
-            row = self._conn.execute(
-                "SELECT state, COUNT(*) as cnt FROM memory_states "
-                "WHERE memory_type=? "
-                "GROUP BY state ORDER BY cnt DESC",
-                (mem_type,)
-            ).fetchall()
-            stats[mem_type] = {r["state"]: r["cnt"] for r in row}
-            stats[mem_type].setdefault("active", 0)
-            stats[mem_type].setdefault("stale", 0)
-            stats[mem_type].setdefault("archived", 0)
-        # 7-day growth: count records created in the last 7 days (from original tables, not state changes)
-        growth_queries = {
-            "knowledge": "SELECT COUNT(*) AS cnt FROM knowledge_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
-            "experience": "SELECT COUNT(*) AS cnt FROM experience_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
-            "task": "SELECT COUNT(*) AS cnt FROM task_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
-        }
-        for mem_type, sql in growth_queries.items():
-            row = self._conn.execute(sql).fetchone()
-            stats[f"{mem_type}_7d_growth"] = row["cnt"] if row else 0
+        # P1-7 (v1.3.0 audit): nine statements over six tables — hold the lock
+        # for the whole aggregate so the report is a consistent snapshot.
+        with self._lock:
+            for mem_type in ("knowledge", "experience", "task", "context", "user", "paper"):
+                row = self._conn.execute(
+                    "SELECT state, COUNT(*) as cnt FROM memory_states "
+                    "WHERE memory_type=? "
+                    "GROUP BY state ORDER BY cnt DESC",
+                    (mem_type,)
+                ).fetchall()
+                stats[mem_type] = {r["state"]: r["cnt"] for r in row}
+                stats[mem_type].setdefault("active", 0)
+                stats[mem_type].setdefault("stale", 0)
+                stats[mem_type].setdefault("archived", 0)
+            # 7-day growth: count records created in the last 7 days (from original tables, not state changes)
+            growth_queries = {
+                "knowledge": "SELECT COUNT(*) AS cnt FROM knowledge_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
+                "experience": "SELECT COUNT(*) AS cnt FROM experience_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
+                "task": "SELECT COUNT(*) AS cnt FROM task_memory WHERE julianday(created_at) >= julianday(datetime('now', '-7 days'))",
+            }
+            for mem_type, sql in growth_queries.items():
+                row = self._conn.execute(sql).fetchone()
+                stats[f"{mem_type}_7d_growth"] = row["cnt"] if row else 0
         return stats
 
     # ── Knowledge evolution (P2-1) ──────────────────────────
@@ -2000,11 +2863,12 @@ class SqliteStore:
     @_require_conn
     def get_evolution_chain(self, knowledge_id: str, limit: int = 10) -> List[Dict]:
         """Return evolution chain for a knowledge entry (both as source and target)."""
-        rows = self._conn.execute(
-            "SELECT * FROM knowledge_evolution WHERE source_id=? OR target_id=? "
-            "ORDER BY created_at DESC LIMIT ?",
-            (knowledge_id, knowledge_id, limit)
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM knowledge_evolution WHERE source_id=? OR target_id=? "
+                "ORDER BY created_at DESC LIMIT ?",
+                (knowledge_id, knowledge_id, limit)
+            ).fetchall()
         return [dict(r) for r in rows]
 
     @_require_conn
@@ -2064,16 +2928,47 @@ class _TransactionContext:
     Wraps BEGIN IMMEDIATE so a batch of saves is atomic. When batch-active,
     save_* methods defer their auto-commit so a later failure rolls back all
     earlier writes (fixes loss of atomicity from per-save commits).
+
+    Re-entrant per thread: a nested ``with store.transaction()`` joins the
+    outer batch instead of issuing a second BEGIN (which SQLite rejects), and
+    only the outermost exit commits/rolls back and releases the lock.
     """
 
-    def __init__(self, conn, lock, batch_setter=None):
+    def __init__(self, conn, lock, batch_setter=None, depth_state=None,
+                 batch_getter=None):
         self.conn = conn
         self.lock = lock
         self._set_batch = batch_setter  # callable(True/False) or None
+        self._depth_state = depth_state
+        self._batch_getter = batch_getter
+        self._nested = False
 
     def __enter__(self):
+        if self._batch_getter is not None and self._batch_getter():
+            # Already inside a transaction on this thread: join it. The outer
+            # context owns COMMIT/ROLLBACK and the lock (RLock is re-entrant,
+            # but we intentionally do not acquire a second time).
+            self._nested = True
+            return self
         self.lock.acquire()
         try:
+            # Python's sqlite3 legacy isolation mode opens an implicit
+            # transaction before the first DML statement and keeps it open
+            # until commit(). A caller that ran a bare `_conn.execute(...)` —
+            # a diagnostic migration, a legacy helper, a test fixture — leaves
+            # one pending, and BEGIN IMMEDIATE below then fails with "cannot
+            # start a transaction within a transaction", aborting the whole
+            # batch. Flush the pending unit of work first: those rows were
+            # committed by the trailing _maybe_commit() in the old code path
+            # anyway, so the outcome is unchanged while the failure becomes
+            # impossible and the stray write is visible in the log. The lock is
+            # held here, so no other thread can have a live transaction.
+            if self.conn.in_transaction:
+                logger.warning(
+                    "transaction(): committing a statement left open by the "
+                    "caller before BEGIN"
+                )
+                self.conn.commit()
             self.conn.execute("BEGIN IMMEDIATE TRANSACTION")
         except Exception:
             # If BEGIN fails (e.g. a transaction is already open) the caller's
@@ -2086,6 +2981,8 @@ class _TransactionContext:
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
+        if self._nested:
+            return False
         try:
             if self._set_batch:
                 self._set_batch(False)
@@ -2095,4 +2992,4 @@ class _TransactionContext:
                 self.conn.rollback()
         finally:
             self.lock.release()
-
+        return False

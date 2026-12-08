@@ -1,5 +1,83 @@
 # EchoMind Changelog
 
+## v1.3.0 — Read Path, Chunking & Evidence Signal (2026-12-04)
+
+Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
+
+### Highlights
+
+| Area | Change |
+|------|--------|
+| **DB-side read path** | FTS5/BM25 knowledge retrieval with external-content index + triggers; scoped user/project/profile filters; tag pushdown; legacy fallback and CJK DB-side n-gram fallback |
+| **Chunking** | Long knowledge is split before storage (code-block safe), with `parent_id/chunk_index/chunk_total`; parent-level dedupe; legacy 2k/4k prefix detection prevents duplicate rows |
+| **Evidence signal** | `retrieve` returns `evidence` (`sufficiency`, `coverage`, `abstain_recommended`, `reason`, `support_ids`); HTTP, MCP, `main.py` and Hermes expose it. Optional client-side verifier is used in the QA harness |
+| **Performance** | Lifecycle sweep removed from the read hot path (per-user throttle + batched cognitive_pos updates); default hot cache 500/context 20. BEIR p95 76.7ms, LOCOMO 56.6ms, PerLTQA 33.4ms |
+| **Observability** | `/ready`, `/metrics` (physical table + FTS rows), request-id correlation, authenticated readiness |
+| **Ops** | `echomind reindex --rechunk` for legacy long rows; partial/failed status and rollback-safe retries |
+
+### Measured results (OSS, v1.2.22 → v1.3.0)
+
+| Metric | v1.2.22 | v1.3.0 |
+|---|---:|---:|
+| memory_native R@10 | 0.4287 | **0.7030** |
+| memory_native nDCG@10 | 0.3082 | **0.5891** |
+| QA-Acc (holdout) | 0.4935 | **0.6130** |
+| Answer F1 | 0.3125 | **0.3833** |
+| AnswerRate | 0.6174 | **0.7087** |
+| BEIR p95 | ~110ms | **76.7ms** |
+| startup (production venv, median; target <2.5s) | 4–6s | **~1.9s** |
+
+**Startup target change (<1.5s → <2.5s):** seven cold starts of the v1.3.0 working tree in the production venv measured a median of ~1.9s and a max of ~2.1s on the test host. The remaining time is the fixed process-start floor — Python/plugin imports, config parsing, SQLite open/migration/PRAGMA and FTS readiness — not retrieval, so <1.5s was not attainable without a different runtime/packaging model. <2.5s still rejects the v1.2.22 4–6s regression and leaves headroom for slower hosts. The benchmark's `startup_ms` includes harness setup, so it is reported separately rather than used as the release gate.
+
+### Known gaps (accepted, tracked for v1.3.1)
+
+- **OverAnswer**: target is ≤0.20; v1.3.0 product-evidence value is **0.2778** (SQuAD2 bench verifier 0.2121). Release decision: accepted as an explicit known gap, not silently waived. Answer-shape/stronger verifier is v1.3.1 work.
+- **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full full-LME run did not complete in the available window.
+- **Coverage**: FTS mainly covers knowledge; experience/task still use legacy paths. Context is still stored as full JSON. Conflict/version resolution remains v1.4 work.
+- **Pro**: v1.3.0 does not add a measurable Pro advantage; pairing still shows parity/noise.
+
+### Migration / compatibility
+
+- Migration v13 adds chunk columns and scope indexes; migration v14 normalizes on-disk timestamps to one canonical format (only values SQLite can parse; malformed legacy values are left untouched); migration v15 adds indexes for the `ORDER BY` columns and the normalized scope predicate. All three are additive and idempotent — no destructive migration. FTS remains external-content and is rebuilt/backfilled idempotently.
+- `retrieval.engine=legacy` is a rollback switch; FTS5-less SQLite falls back to DB LIKE/legacy.
+- Existing long rows are not auto-rechunked; run `reindex --rechunk` explicitly.
+- Verified against Hermes v0.23.3, Claude Code 2.1.331, OpenCode 1.19.6 (plus OpenCode 2.x V2 path pending runtime verification).
+
+### Follow-up defect fixes
+
+An independent audit of the v1.3.0 read path found defects the release benchmarks could not surface, because they degrade silently rather than lowering a score. The items below are fixed in the working tree; each was reproduced on a temporary database first, and the storage ones are covered by a regression test that was shown to fail against the unfixed code. Schema migration **v15** adds indexes only (no table or data change) and is applied idempotently on open.
+
+| Area | Change |
+|------|--------|
+| **Transaction scope** | `transaction()` no longer relies on process-global state: the batch flag is thread-local and the same thread reuses the outer transaction, so a nested helper can never commit early or roll back a caller's batch |
+| **Reflection persistence scope** | Reflection-derived knowledge is written to the source records' project/profile instead of landing in the shared default bucket, so a reflection from a scoped session no longer becomes globally visible |
+| **Delete atomicity** | `delete_memory`, `delete_user_memories` and `delete_expired` run their multi-table cascades inside one transaction — a mid-way failure used to leave a user's memory half-erased with no rollback |
+| **TTL sweep safety** | `_expired()` now treats only a timestamp that parses **and** predates the cutoff as expired. An unparseable value (legacy garbage, truncated ISO string, hand-edited row) is kept instead of being hard-deleted |
+| **Read-path locking** | Every loader and search entry point takes the store lock; previously reads shared the connection unlocked, risking `recursive use of cursors not allowed` under concurrent traffic |
+| **Loader bounds** | `load_research_notes` was the only loader without a `LIMIT` and read the whole table; it is now bounded by `storage.load_limit` like its siblings |
+| **Scoped-read indexes** | Migration v15 adds `idx_context_updated`, `idx_transcripts_updated`, `idx_evolution_created`, `idx_context_user_updated`, `idx_transcripts_user_updated` and `idx_knowledge_scope_norm`. Ordering by `updated_at` (and filtering by user/profile) no longer costs a full scan plus a temp B-tree |
+| **Scope predicates** | The tenant/project/profile predicate was an OR-chain (`user_id = ? OR user_id = 'default'`, `project = ? OR project IS NULL OR project = ''`), which SQLite can only use for an index's first column. It is now written as `IN` over a normalized value — the same result set, verifiable by a differential test over 216 scope combinations, but seekable |
+| **Lexical fallback** | `search_knowledge_like` no longer evaluates its `LIKE` patterns twice (the second OR-chain filtered nothing, since the score already required ≥1 hit) and always produces well-formed SQL when no scope argument is supplied |
+| **FTS update trigger** | The knowledge FTS trigger is now `AFTER UPDATE OF content, id, user_id, project, profile, tags` with a `WHEN old IS NOT new` guard. Lifecycle updates (`trust_score`, `access_count`, `last_access_at`) fired on every retrieve and re-indexed unchanged text twice per row |
+| **Config robustness** | A config whose root node or a section is not a mapping no longer crashes construction or `get_section()`; the invalid section falls back to the documented defaults (`storage: [1,2,3]` and `retrieval: "oops"` both load cleanly) |
+| **Tests** | 201 → 280 collected (HEAD → working tree). `tests/test_storage.py` alone grows 21 → 57 (delete atomicity, TTL safety, lock acquisition on 11 read entry points, loader bounds, `EXPLAIN QUERY PLAN` index assertions, 216-combination scope differential, FTS trigger firing via `conn.total_changes`) |
+
+### Defects reproduced but **not yet fixed**
+
+These are confirmed with runnable reproductions and remain open, so the audit is not mistaken for a complete fix pass.
+
+| Item | Observed behaviour |
+|------|--------------------|
+| **Batch semantic scoring** | `_batch_score_inner` still collects the first N integers from the reply. A model that echoes its own `[0] … [1] … [2]` labels is read as `[0.0, 0.7, 0.1]` instead of the scored values, and a short reply is zero-padded silently |
+| **Weight loading** | `load_weights_for_user` accepts any numeric value: `{'relevance': 99.0, 'recency': -5.0, …}` loads verbatim (sum 94.34). No range check against `_WEIGHT_SPEC`, no renormalization |
+| **Fallback reflection prompt** | The `reflect` template (en and zh) omits `confidence`, while `ReflectionOutput.confidence` is required — a reply that follows the template exactly fails validation and degrades to keyword extraction |
+| **Retry policy** | Permanent 4xx responses are retried three times with fixed backoff and `Retry-After` is ignored |
+| **Auth fail-open** | If `server.api_key` is an unexpanded `${VAR}` (or the env var is unset), `verify_api_key` logs a warning and returns "" — every request is then allowed. A typo in the variable name silently disables authentication instead of failing closed |
+
+> **Residual known failure:** `tests/test_core.py::TestReflection::test_reflect_with_llm` fails on a `conftest.py` fixture that supplies data the reflection contract rejects. It is a test-harness defect, not a product regression, and is tracked separately.
+
+---
+
 ## v1.2.22 — Configurable Scale Limits + Injection/Delete Hardening (2026-12-02)
 
 Operational hardening patch. No schema migration. 194 → 201 tests.

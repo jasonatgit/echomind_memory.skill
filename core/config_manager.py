@@ -144,18 +144,26 @@ FALLBACK_CONFIG = {
         # v1.2.22: per-agent in-memory mirror cap (legacy 5,000). Raise for
         # larger single-process deployments; DB-side retrieval lands in v1.3.
         "max_items": 20000,
+        # v1.3: DB-side knowledge retrieval. "legacy" is a safe rollback.
+        "engine": "fts",
+        "evidence_threshold": 0.30,
         "research_top_k": 5,
         "context_limit": 2,
         # Deprecated since v1.2.13: unused — experience scoring no longer has
         # a constant recency term (freshness is the single recency lever).
         # "recency_multiplier": 0.5,
         "state_scan_limit": 1000,
+        # v1.3 perf: lifecycle sweep is throttled per user on the read path.
+        "state_sweep_interval_s": 60,
     },
     "storage": {
         # v1.2.22: startup mirror limit and knowledge content cap. The legacy
         # constants were 5,000 and 2,000; both are now configurable.
         "load_limit": 20000,
         "max_content_chars": 4000,
+        "chunk_chars": 1500,
+        "hot_cache_limit": 500,
+        "hot_context_limit": 20,
     },
     "inference": {
         "min_occurrence": 2,
@@ -277,6 +285,11 @@ class ConfigManager:
             "retrieval.max_items": (int, lambda v: v > 0),
             "storage.load_limit": (int, lambda v: v > 0),
             "storage.max_content_chars": (int, lambda v: v >= 256),
+            "storage.chunk_chars": (int, lambda v: v >= 256),
+            "storage.hot_cache_limit": (int, lambda v: v > 0),
+            "storage.hot_context_limit": (int, lambda v: v > 0),
+            "retrieval.state_sweep_interval_s": (int, lambda v: v >= 0),
+            "retrieval.evidence_threshold": (float, lambda v: 0.0 <= v <= 1.0),
         }
         self._invalid_keys = set()
         for section_key, (expected_type, validator) in schema.items():

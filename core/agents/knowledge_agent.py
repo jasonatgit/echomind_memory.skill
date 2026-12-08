@@ -6,6 +6,7 @@ import re
 import hashlib
 from typing import Dict, List, Set
 
+from ..scoring import parse_db_ts
 from ..models.knowledge import KnowledgeEntry
 from ..provenance import tags_match
 
@@ -31,24 +32,48 @@ class KnowledgeMemoryAgent:
         logger.warning(
             "knowledge eviction: store=%d > max_items=%d; evicting %d oldest",
             len(self.store), limit, excess)
-        for entry_id in list(self.store.keys())[:excess]:
+
+        def _age(entry: KnowledgeEntry) -> float:
+            meta = entry.metadata if isinstance(entry.metadata, dict) else {}
+            timestamp = (entry.last_access_at or meta.get("last_access_at")
+                         or meta.get("last_updated") or entry.created_at)
+            parsed = parse_db_ts(timestamp)
+            return parsed.timestamp() if parsed else float("-inf")
+
+        oldest = sorted(self.store, key=lambda eid: _age(self.store[eid]))[:excess]
+        for entry_id in oldest:
             self._remove_from_index(entry_id)
             entry = self.store.get(entry_id)
             if entry:
                 # _content_index uses the tenant-scoped content hash (int) as
                 # key, not entry_id (F5, v1.2.15).
-                ch = self._tenant_content_hash(self._entry_uid(entry), entry.content)
+                meta = entry.metadata if isinstance(entry.metadata, dict) else {}
+                ch = self._tenant_content_hash(
+                    self._entry_uid(entry), entry.content,
+                    project=meta.get("project", ""), profile=meta.get("profile", ""))
                 self._content_index.pop(ch, None)
             del self.store[entry_id]
 
     def _entry_uid(self, entry: KnowledgeEntry) -> str:
         return entry.user_id if entry.user_id else entry.metadata.get("user_id", "default")
 
-    def _tenant_content_hash(self, user_id: str, content: str) -> int:
-        """F5 (v1.2.15 audit): content hash scoped by tenant. A bare content
-        md5 let identical content from two users dedup/overwrite across
-        tenants. The \\x00 separator avoids user/content boundary ambiguity."""
-        return int(hashlib.md5(f"{user_id or 'default'}\x00{content}".encode()).hexdigest(), 16) % (2**63 - 1)
+    def _tenant_content_hash(self, user_id: str, content: str,
+                             project: str = "", profile: str = "") -> int:
+        """Content hash scoped by user + project + profile.
+
+        Identical content in two projects/profiles is two independent documents;
+        including the scope prevents the in-memory mirror from suppressing the
+        second write after the DB path was made scope-aware (v1.3).
+        """
+        seed = (f"{user_id or 'default'}\x00{project or ''}\x00"
+                f"{profile or ''}\x00{content}")
+        return int(hashlib.md5(seed.encode()).hexdigest(), 16) % (2**63 - 1)
+
+    @staticmethod
+    def _entry_scope(entry: KnowledgeEntry) -> tuple[str, str]:
+        meta = entry.metadata if isinstance(entry.metadata, dict) else {}
+        return (str(meta.get("project", "") or ""),
+                str(meta.get("profile", "") or ""))
 
     def _add_to_index(self, entry: KnowledgeEntry):
         uid = self._entry_uid(entry)
@@ -200,7 +225,9 @@ class KnowledgeMemoryAgent:
         # F5 (v1.2.15 audit): dedup key is tenant-scoped — same content from
         # two users must NOT collapse into one entry.
         uid = metadata.get("user_id", "default")
-        content_hash = self._tenant_content_hash(uid, content)
+        project = metadata.get("project", "")
+        profile = metadata.get("profile", "")
+        content_hash = self._tenant_content_hash(uid, content, project=project, profile=profile)
         if content_hash in self._content_index:
             existing_id = self._content_index[content_hash]
             existing_entry = self.store.get(existing_id)
@@ -213,7 +240,10 @@ class KnowledgeMemoryAgent:
                 )
                 return existing_id
         for existing_id, existing_entry in self.store.items():
-            if existing_entry.content == content and self._entry_uid(existing_entry) == uid:
+            e_project, e_profile = self._entry_scope(existing_entry)
+            if (existing_entry.content == content
+                    and self._entry_uid(existing_entry) == uid
+                    and e_project == project and e_profile == profile):
                 existing_entry.metadata["access_count"] = (
                     existing_entry.metadata.get("access_count", 0) + 1
                 )

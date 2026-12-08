@@ -67,6 +67,9 @@ retrieval:
   # v1.2.22: per-agent in-memory mirror cap (legacy 5,000). Raise for larger
   # single-process deployments; DB-side retrieval lands in v1.3.
   max_items: 20000
+  # v1.3: DB-side knowledge retrieval. legacy = safe rollback.
+  engine: fts
+  evidence_threshold: 0.30
   # experience_limit caps the candidate count. experience_min_success_rate_initial
   # is a SWITCH, not a rate: >0.5 drops failed experiences, <=0.5 includes them
   # (and the failed-retry score boost applies). Entries carry only success: bool.
@@ -82,6 +85,7 @@ retrieval:
   # single recency lever). Kept commented for reference; uncommenting has no effect.
   # recency_multiplier: 0.5
   state_scan_limit: 1000
+  state_sweep_interval_s: 60
   # LLM semantic domain fallback on the retrieve path (v1.2.15): default OFF.
   # When off, domain detection uses keyword matching only and falls back to the
   # configured default domain — a sync LLM call here previously blocked a
@@ -94,6 +98,9 @@ retrieval:
 storage:
   load_limit: 20000
   max_content_chars: 4000
+  chunk_chars: 1500
+  hot_cache_limit: 500
+  hot_context_limit: 20
 
 # Client integration hooks (v1.2.21). Used by the Claude Code plugin and the
 # OpenCode plugin through POST /api/hooks/{claude,opencode}.

@@ -296,7 +296,7 @@ class EchomindMemoryProvider(_MemoryProviderBase):
             if not self._agent._pending_reflection:
                 self._agent._set_pending_owner(
                     self._user_id, getattr(self, "_profile", "default"),
-                    platform=PLATFORM)
+                    platform=PLATFORM, project=self._project_id)
             try:
                 self._agent.shutdown()
             except Exception:
@@ -1092,6 +1092,25 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         """Hint shown when the provider is present but unavailable."""
         return ""
 
+    @staticmethod
+    def _format_evidence(result: Dict) -> str:
+        evidence = result.get("evidence") if isinstance(result, dict) else None
+        if not isinstance(evidence, dict) or not evidence:
+            return ""
+        support = evidence.get("support_ids") or []
+        if isinstance(support, (list, tuple, set)):
+            support_text = ",".join(str(x) for x in support[:8])
+        else:
+            support_text = str(support)
+        try:
+            suff = f"{float(evidence.get('sufficiency', 0.0)):.4f}"
+        except (TypeError, ValueError):
+            suff = "0.0000"
+        return (f"Evidence: sufficiency={suff} "
+                f"reason={evidence.get('reason', 'unknown')} "
+                f"abstain_recommended={bool(evidence.get('abstain_recommended', False))} "
+                f"support_ids={support_text}")
+
     def _format_prefetch_context(self, result: Dict) -> str:
         """Format retrieval results as compact markdown context injection.
 
@@ -1099,10 +1118,13 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         Compatible with Hermes v0.20+ build_memory_context_block.
         """
         memories = result.get("retrieved_memories", [])
+        evidence_text = self._format_evidence(result)
         if not memories:
-            return ""
+            return evidence_text
 
         lines = ["<memory-context>"]
+        if evidence_text:
+            lines += [evidence_text, ""]
 
         # One-liner user profile
         user_data = result.get("user", {})
@@ -1130,10 +1152,13 @@ class EchomindMemoryProvider(_MemoryProviderBase):
     def _format_search_result(self, result: Dict) -> str:
         """Format retrieval results as LLM friendly text"""
         memories = result.get("retrieved_memories", [])
+        evidence_text = self._format_evidence(result)
         if not memories:
-            return "No relevant memories found"
+            return evidence_text or "No relevant memories found"
 
         lines = ["Found the following relevant memories:"]
+        if evidence_text:
+            lines += [evidence_text, ""]
         for i, mem in enumerate(memories[:8], 1):
             lines.append(f"{i}. [{mem.source}] {mem.content[:150]}")
         return "\n".join(lines)

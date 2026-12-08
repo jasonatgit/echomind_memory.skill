@@ -9,6 +9,7 @@ call sites are unchanged.
 """
 
 import logging
+import time
 from typing import Callable
 
 logger = logging.getLogger("MemoryAgent")
@@ -33,6 +34,7 @@ class MemoryLifecycle:
         self.cfg = cfg
         self._freshness = freshness_fn
         self._persistence_enabled = persistence_enabled_fn
+        self._last_sweep: dict[str, float] = {}
         if stale_threshold is not None:
             self.FRESHNESS_STALE_THRESHOLD = stale_threshold
         if archive_threshold is not None:
@@ -42,7 +44,7 @@ class MemoryLifecycle:
         if cognitive_exo_threshold is not None:
             self.COGNITIVE_EXO_THRESHOLD = cognitive_exo_threshold
 
-    def update_memory_states(self, user_id: str = ""):
+    def update_memory_states(self, user_id: str = "", force: bool = False):
         """Scan recent memories and update states based on Ebbinghaus freshness.
 
         Maps freshness scores to states:
@@ -56,6 +58,20 @@ class MemoryLifecycle:
         """
         if not self._persistence_enabled() or not self.db._conn:
             return
+        # v1.3 perf: lifecycle is a housekeeping action, not part of answering a
+        # query. Throttle it per user so a burst of retrievals does not run the
+        # thousand-row sweep (and its thousands of commits) on every request.
+        if user_id and not force:
+            try:
+                interval = float(self.cfg.get(
+                    "retrieval", "state_sweep_interval_s", default=60))
+            except (TypeError, ValueError):
+                interval = 60.0
+            now_mono = time.monotonic()
+            last = self._last_sweep.get(user_id, 0.0)
+            if interval > 0 and now_mono - last < interval:
+                return
+            self._last_sweep[user_id] = now_mono
         try:
             limit = self.cfg.get("retrieval", "state_scan_limit", default=1000)
         except Exception:
@@ -109,11 +125,34 @@ class MemoryLifecycle:
                 # it after the batch keeps the transaction boundary exactly the
                 # four-table state transitions and nothing else.
                 if mem_type == "knowledge":
+                    # Bulk cognitive_pos update: one transaction + one commit.
+                    # The old loop called migrate_cognitive_pos per row, which
+                    # committed per row (the dominant retrieve latency).
+                    pos_updates = []
                     for r in rows:
                         current = self.db.get_memory_state(mem_type, r["rid"])
                         if current in ("archived", "superseded"):
                             continue
-                        self.migrate_cognitive_pos(r["rid"], self._freshness(dict(r)))
+                        freshness = self._freshness(dict(r))
+                        if freshness < self.COGNITIVE_EXO_THRESHOLD:
+                            new_pos = "exo"
+                        elif freshness < self.COGNITIVE_FOK_THRESHOLD:
+                            new_pos = "fok"
+                        else:
+                            new_pos = "nok"
+                        pos_updates.append((new_pos, r["rid"]))
+                    if pos_updates:
+                        with self.db.transaction():
+                            self.db._conn.executemany(
+                                "UPDATE knowledge_memory SET metadata = json_set("
+                                "CASE WHEN json_type(metadata) IS NULL THEN '{}' ELSE metadata END, "
+                                "'$.cognitive_pos', ?) WHERE id = ? "
+                                "AND COALESCE(json_extract(metadata, '$.cognitive_pos'), '') <> ?",
+                                [(pos, rid, pos) for pos, rid in pos_updates])
+                    for pos, rid in pos_updates:
+                        entry = self.knowledge_agent.store.get(rid)
+                        if entry is not None:
+                            entry.metadata["cognitive_pos"] = pos
         except Exception as e:
             # F2 (v1.2.15 audit): data-loss path (zero lifecycle transitions);
             # it must be observable, not debug-silent.

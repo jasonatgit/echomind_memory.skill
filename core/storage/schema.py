@@ -146,7 +146,116 @@ _MIGRATIONS = [
          "ALTER TABLE context_memory ADD COLUMN trace TEXT DEFAULT '{}'",
          "CREATE INDEX IF NOT EXISTS idx_context_trace ON context_memory(session_id, updated_at)",
      ]),
+    (13, "Add chunk metadata + FTS indexes for DB-side knowledge retrieval",
+     [
+         "ALTER TABLE knowledge_memory ADD COLUMN parent_id TEXT DEFAULT ''",
+         "ALTER TABLE knowledge_memory ADD COLUMN chunk_index INTEGER DEFAULT 0",
+         "ALTER TABLE knowledge_memory ADD COLUMN chunk_total INTEGER DEFAULT 1",
+         "CREATE INDEX IF NOT EXISTS idx_knowledge_parent ON knowledge_memory(parent_id)",
+         "CREATE INDEX IF NOT EXISTS idx_knowledge_scope_updated ON knowledge_memory(user_id, project, profile, updated_at)",
+         "CREATE INDEX IF NOT EXISTS idx_experience_scope_updated ON experience_memory(user_id, project, profile, created_at)",
+     ]),
+    (14, "Normalize timestamp columns to one canonical format",
+     [
+         # Two writers coexisted: the DDL default ``datetime('now')`` produced
+         # 'YYYY-MM-DD HH:MM:SS' while ``datetime.isoformat()`` callers wrote
+         # 'YYYY-MM-DDTHH:MM:SS+00:00'. As strings 'T' (0x54) > ' ' (0x20), so a
+         # strictly older ISO row sorted ahead of a newer space-form row in
+         # every ``ORDER BY <col> DESC`` — visible as the wrong "recent
+         # memories" order. New writes are normalized in Python (_norm_ts);
+         # this rewrites rows already on disk. Only values SQLite can parse are
+         # touched, so a malformed legacy value is left exactly as it was
+         # rather than being replaced with NULL or "now".
+         f"UPDATE {_t} SET {_c} = strftime('%Y-%m-%d %H:%M:%S', {_c}) "
+         f"WHERE {_c} IS NOT NULL AND {_c} <> '' "
+         f"AND strftime('%Y-%m-%d %H:%M:%S', {_c}) IS NOT NULL "
+         f"AND {_c} <> strftime('%Y-%m-%d %H:%M:%S', {_c})"
+         for _t, _c in (
+             ("knowledge_memory", "created_at"),
+             ("knowledge_memory", "updated_at"),
+             ("knowledge_memory", "last_access_at"),
+             ("knowledge_memory", "last_verified_at"),
+             ("experience_memory", "created_at"),
+             ("experience_memory", "last_access_at"),
+             ("task_memory", "created_at"),
+             ("task_memory", "updated_at"),
+             ("task_memory", "last_access_at"),
+             ("context_memory", "created_at"),
+             ("context_memory", "updated_at"),
+             ("context_memory", "last_access_at"),
+             ("context_archive", "archived_at"),
+             ("user_memory", "created_at"),
+             ("user_memory", "last_updated"),
+             ("user_memory", "last_access_at"),
+             ("research_papers", "created_at"),
+             ("research_papers", "last_access_at"),
+             ("research_notes", "created_at"),
+             ("research_notes", "updated_at"),
+             ("session_transcripts", "created_at"),
+             ("session_transcripts", "updated_at"),
+             ("reflections", "created_at"),
+             ("knowledge_evolution", "created_at"),
+             ("memory_states", "state_changed_at"),
+             ("hit_history", "ts"),
+         )
+     ]),
+    (15, "Index the ORDER BY columns of the unbounded loaders",
+     [
+         # P1-7 (v1.3.0 audit): load_contexts() runs
+         # ``ORDER BY updated_at DESC LIMIT ?`` over the whole table, but
+         # context_memory had no index on updated_at (task_memory has had
+         # idx_task_updated since the base schema). Every recall therefore paid
+         # a full scan plus a temp B-tree sort. Same for the transcript search
+         # and the evolution chain, which both order by a timestamp that only
+         # had a user/owner-keyed index.
+         "CREATE INDEX IF NOT EXISTS idx_context_updated ON context_memory(updated_at)",
+         "CREATE INDEX IF NOT EXISTS idx_transcripts_updated ON session_transcripts(updated_at)",
+         "CREATE INDEX IF NOT EXISTS idx_evolution_created ON knowledge_evolution(created_at)",
+         # A bare (updated_at) index fixes the unscoped loader, but every
+         # scoped read filters on (user_id, profile) first and then still had
+         # to sort — idx_context_profile alone leaves a temp B-tree in the
+         # plan. Trailing updated_at lets one index serve both the filter and
+         # the ORDER BY.
+         "CREATE INDEX IF NOT EXISTS idx_context_user_updated ON context_memory(user_id, profile, updated_at)",
+         "CREATE INDEX IF NOT EXISTS idx_transcripts_user_updated ON session_transcripts(user_id, updated_at)",
+         # Scope seeks. Every scoped knowledge read filters
+         # user_id / project / profile and then orders by updated_at, but the
+         # legacy NULL-and-empty arms of those predicates made the existing
+         # single-column indexes unusable for anything past the first column.
+         # Normalizing the nullable columns inside the index lets a plain
+         # `COALESCE(project,'') IN (?, '')` predicate seek instead of scan,
+         # and the trailing updated_at keeps the ORDER BY out of a temp B-tree.
+         "CREATE INDEX IF NOT EXISTS idx_knowledge_scope_norm "
+         "ON knowledge_memory(user_id, COALESCE(project,''), COALESCE(profile,''), updated_at)",
+     ]),
+
 ]
+
+# SCHEMA_VERSION is the base-DDL version; _MIGRATIONS carries every subsequent
+# incremental version. Diagnostics and readiness must report the latter, not
+# the historical constant, or a healthy v13 database looks out of date.
+LATEST_SCHEMA_VERSION = max(
+    [SCHEMA_VERSION] + [version for version, _desc, _stmts in _MIGRATIONS]
+)
+
+# Application tables expected after ensure_tables(). FTS shadow tables are
+# intentionally excluded: they are an index, not product memory tables.
+REQUIRED_TABLES = (
+    "user_memory",
+    "task_memory",
+    "experience_memory",
+    "context_memory",
+    "knowledge_memory",
+    "research_papers",
+    "research_notes",
+    "reflections",
+    "session_transcripts",
+    "reflection_daily_count",
+    "hit_history",
+    "memory_states",
+    "knowledge_evolution",
+    "context_archive",
+)
 
 _PROFILE_TABLES = [
     "user_memory", "task_memory", "experience_memory",

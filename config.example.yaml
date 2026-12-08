@@ -36,13 +36,19 @@ reflection:
 retrieval:
   # v1.2.22: per-agent in-memory mirror cap (legacy 5,000)
   max_items: 20000
+  engine: fts              # legacy | fts
+  evidence_threshold: 0.30
   experience_limit: 5
   state_scan_limit: 1000
+  state_sweep_interval_s: 60
 
 # v1.2.22: startup mirror limit + knowledge content cap (legacy 5,000/2,000)
 storage:
   load_limit: 20000
   max_content_chars: 4000
+  chunk_chars: 1500
+  hot_cache_limit: 500
+  hot_context_limit: 20
 
 # ── Client integration hooks (Claude Code / OpenCode) ──
 hooks:

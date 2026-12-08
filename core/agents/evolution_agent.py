@@ -50,10 +50,13 @@ class KnowledgeEvolutionAgent:
 
     def known_core_terms(self, user_id: str, domain: str = "",
                          limit: int = None) -> set:
-        """Build the "known core terms" set. In-memory store first; DB fallback
-        when the in-memory store is below MIN_TERM_STORE_SIZE (cold start /
-        eviction), fixing AEIS's `query_nodes(limit=80)` incompleteness with an
-        exact SQL query instead of sampling.
+        """Build the "known core terms" set from the full persisted corpus.
+
+        The FTS hot cache is intentionally bounded, so using it as a proxy for
+        the whole corpus makes old terms look new whenever entries fall outside
+        the mirror. When persistence is enabled, query the DB regardless of the
+        in-memory size; the in-memory entries are still unioned as a fallback
+        and to cover any not-yet-mirrored value.
         """
         limit = limit or self.TERM_LIMIT
         cache_key = (user_id, domain or "*", limit)
@@ -67,13 +70,14 @@ class KnowledgeEvolutionAgent:
                        if (e.metadata.get("domain") or e.metadata.get("category") or "") == domain]
         entries = entries[:limit]
 
-        # DB fallback only when in-memory corpus is too thin (cold start/eviction)
-        if len(entries) < self.MIN_TERM_STORE_SIZE and self._persistence_enabled():
+        if self._persistence_enabled():
             try:
-                for content in self.db.get_knowledge_content(user_id, domain, limit):
-                    add_core_grams(known, content)
+                rows = self.db.load_knowledge_records(
+                    user_id=user_id, domain=domain or None, limit=limit)
+                for row in rows:
+                    add_core_grams(known, row.get("content") or "")
             except Exception:
-                logger.debug("Known-core-terms DB fallback failed; using memory only",
+                logger.debug("Known-core-terms DB lookup failed; using memory only",
                              exc_info=True)
 
         for e in entries:
@@ -134,14 +138,21 @@ class KnowledgeEvolutionAgent:
             candidates = self.knowledge_agent.search(query=content, user_id=user_id,
                                                      domain=domain, top_k=50)
             best_sim, best_id, best_content = 0.0, None, ""
+            knowledge_root = str(knowledge_id).split(":c", 1)[0]
             for c in candidates:
                 # F3 (v1.2.15 audit): the freshly saved entry itself is always
                 # in the candidate set with Jaccard 1.0, so the old post-loop
                 # self-reference check (`best_id == knowledge_id`) made
                 # evolution detection a deterministic no-op. Exclude it inside
                 # the loop instead.
-                c_id = c.get("id")
-                if c_id == knowledge_id:
+                c_id = str(c.get("id") or "")
+                meta = c.get("metadata") if isinstance(c.get("metadata"), dict) else {}
+                candidate_parent = str(meta.get("parent_id") or c.get("parent_id") or "")
+                candidate_root = c_id.split(":c", 1)[0]
+                if (c_id == knowledge_id
+                        or candidate_root == knowledge_root
+                        or candidate_parent == knowledge_id
+                        or candidate_parent == knowledge_root):
                     continue
                 sim = jaccard_similarity(content[:500], (c.get("content", "") or "")[:500])
                 if sim > best_sim:

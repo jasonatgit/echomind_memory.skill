@@ -360,7 +360,19 @@ def _process_reflection(
                         list(output.get("new_knowledge") or []) + \
                         list(output.get("procedural_rules") or [])
                 if items:
-                    persist(user_id, items)
+                    # Reflection must land in the scope of the source records,
+                    # not the shared default bucket.
+                    from collections import Counter
+                    projects = Counter(str(r.get("project") or "default")
+                                       for r in (records or [])
+                                       if isinstance(r, dict))
+                    profiles = Counter(str(r.get("profile") or "default")
+                                       for r in (records or [])
+                                       if isinstance(r, dict))
+                    scope_project = projects.most_common(1)[0][0] if projects else None
+                    scope_profile = profiles.most_common(1)[0][0] if profiles else None
+                    persist(user_id, items, project=scope_project,
+                            profile=scope_profile, platform=platform)
         except Exception as e:
             logger.warning(f"Failed to persist reflection knowledge: {e}")
 

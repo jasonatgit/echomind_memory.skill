@@ -4,6 +4,7 @@ import logging
 from datetime import datetime, timezone
 from typing import List, Dict, Optional
 
+from ..scoring import parse_db_ts
 from ..models.task import TaskMemory
 from ..storage.sqlite_store import stable_memory_key
 
@@ -27,7 +28,12 @@ class TaskMemoryAgent:
         logger.warning(
             "%s eviction: store=%d > max_items=%d; evicting %d oldest",
             self.__class__.__name__, len(self.store), limit, excess)
-        for k in list(self.store.keys())[:excess]:
+
+        def _age(task: TaskMemory) -> float:
+            parsed = parse_db_ts(task.updated_at or task.created_at)
+            return parsed.timestamp() if parsed else float("-inf")
+
+        for k in sorted(self.store, key=lambda key: _age(self.store[key]))[:excess]:
             del self.store[k]
 
 

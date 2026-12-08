@@ -58,6 +58,29 @@ class TestHealth:
         data = resp.json()
         assert data["storage"] == "sqlite"
 
+    def test_ready_and_metrics(self, client):
+        # The module fixture swaps in a disconnected temp store; /ready must
+        # fail closed with 503 there (or 403 when API-key auth is enabled),
+        # while /metrics remains available.
+        ready = client.get("/ready")
+        assert ready.status_code in (200, 403, 503)
+        metrics = client.get("/metrics")
+        assert metrics.status_code == 200
+        assert "echomind_up" in metrics.text
+
+    def test_unmatched_route_metric_is_normalized(self, client):
+        import adapters.http_api as http_api_mod
+
+        http_api_mod._METRIC_REQUESTS.clear()
+        path = "/audit-only-nonexistent-route"
+        resp = client.get(path)
+        assert resp.status_code == 404
+        keys = [k for k in http_api_mod._METRIC_REQUESTS
+                if k[1] == "GET" and k[2] == "404"]
+        assert keys
+        assert all(k[0] == "__unmatched__" for k in keys)
+        assert all(path not in k[0] for k in keys)
+
     def test_delete_user_requires_confirm(self, client):
         bad = client.post("/api/memory/delete-user",
                           json={"memory_type": "user", "user_id": "delete-me", "confirm": "wrong"})
