@@ -93,6 +93,8 @@ export ECHOMIND_API_KEY="your-secret"
 
 When either is set, `/api/*` and `/mcp` require the `X-API-Key` header. `server.api_key` also accepts an env reference, e.g. `api_key: "${ECHOMIND_API_KEY}"`.
 
+If the referenced variable is missing or empty, the service stays up but fails closed: protected routes return 401, `/ready` returns 503 with `auth_misconfigured`, and `/docs`/`/openapi.json` return 404. Set `server.api_key: ""` explicitly if you intend to disable auth.
+
 ---
 
 ### Automatic memory for Claude Code / OpenCode (v1.2.21)

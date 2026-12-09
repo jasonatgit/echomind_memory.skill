@@ -32,7 +32,7 @@
 ### Known gap（已接受，v1.3.1 跟踪）
 
 - **OverAnswer**：目标为 ≤0.20；v1.3.0 产品 evidence 值 **0.2778**（SQuAD2 bench verifier 0.2121）。发布决定：作为显式 known gap 接受，不静默放宽；answer-shape/更强 verifier 放 v1.3.1。
-- **Full-LME**：Core9 的 LongMemEval 仍按 2k 构建；10 题 full-content 子集 R@10 **0.8 vs 0.4**（v1.2.22），但完整 full-LME 未在可用窗口内跑完。
+- **Full-LME**：Core9 的 LongMemEval 仍按 2k 构建；10 题 full-content 子集 R@10 **0.8 vs 0.4**（v1.2.22），但完整 LongMemEval 未在可用窗口内跑完。
 - **覆盖**：FTS 主要覆盖 knowledge；experience/task 仍走 legacy。context 仍为整段 JSON。冲突/版本链仍是 v1.4。
 - **Pro**：v1.3.0 未增加可测 Pro 优势；配对仍为持平/噪声。
 
@@ -45,7 +45,7 @@
 
 ### 后续缺陷修复
 
-对 v1.3.0 读路径的独立审计发现了一批基准测试**测不出来**的缺陷——它们不降低指标，只是静默地降级行为。下表各项已在工作树中修复；存储层每一项都先在临时库上复现，并由一条"在未修复代码上会失败"的回归测试覆盖。语义评分、权重加载等尚无修复的项列在本节末尾"已复现但尚未修复"表中。Schema 迁移 **v15** 只加索引（不改表、不改数据），打开数据库时幂等应用。
+对 v1.3.0 读路径的独立审计发现了一批基准测试**测不出来**的缺陷——它们不降低指标，只是静默地降级行为。下表各项已在工作树中修复；存储层每一项都先在临时库上复现，并由一条"在未修复代码上会失败"的回归测试覆盖。Schema 迁移 **v14** 归一化时间戳格式，**v15** 新增索引；迁移 14 会先检查目标列是否存在，因此从 v1.2.22 升级、且 `user_memory` 早于 `created_at` 的库会跳过这一条 UPDATE，而不是中止整个升级。两条迁移均在打开数据库时幂等应用。
 
 | 领域 | 改动 |
 |------|------|
@@ -60,7 +60,13 @@
 | **词法兜底** | `search_knowledge_like` 不再把 `LIKE` 模式求值两遍（第二遍 OR 链其实没筛掉任何行，因为评分已要求至少命中一个词）；无 scope 参数时也一定生成合法 SQL |
 | **FTS 更新触发器** | knowledge 的 FTS 触发器改为 `AFTER UPDATE OF content, id, user_id, project, profile, tags` + `WHEN old IS NOT new` 守卫。生命周期写入（`trust_score`、`access_count`、`last_access_at`）过去每次 retrieve 都触发，对未变的文本每行重建两次索引 |
 | **配置健壮性** | 配置根节点或某个段落不是映射时，构造与 `get_section()` 都不再崩；非法段落回落到文档默认值（`storage: [1,2,3]` 与 `retrieval: "oops"` 均可正常加载） |
-| **测试** | 201 → 280（HEAD → 工作树，`--collect-only` 实测）。仅 `tests/test_storage.py` 就从 21 增到 57（删除原子性、TTL 安全、11 个读入口的持锁验证、loader 上限、`EXPLAIN QUERY PLAN` 索引断言、216 组合作用域差分、用 `conn.total_changes` 验证 FTS 触发器是否触发） |
+| **旧库迁移升级** | 迁移 14 在发出时间戳归一化 `UPDATE` 前先检查表/列是否存在。v1.2.22 中由旧复合主键重建产生的 `user_memory` 没有 `created_at`；该条语句会被跳过，而不是中止整个升级。已用阶段 0 的 v1.2.22 备份副本（`user_version=12`）验证：升级到 v15、行数全部保留，且没有凭空补出时间戳列 |
+| **鉴权 fail-closed** | 鉴权改为三态：显式空 key = 关闭；字面量或可解析 key = 开启；`${VAR}` 引用解析为空 = `misconfigured`。后者下所有受保护 API/MCP/hook 路由返回 401，`/ready` 返回 503 + `auth_misconfigured`，密钥比较使用 `hmac.compare_digest`。变量名拼错不再会静默关闭鉴权 |
+| **liveness 与文档暴露** | `/health` 仅保留 liveness（`status`、`storage`），不再泄露数据库文件名或版本。鉴权开启或配置错误时，FastAPI 的 `/docs`、`/redoc`、`/openapi.json` 返回 404；仅显式无鉴权模式可用 |
+| **批量语义评分** | `_batch_score_inner` 现在按 `[i] score` 标签逐项落位；没有标签时接受空格分隔回复；标签/数量不匹配时逐条回退，不再静默补零或把提示词序号当分数 |
+| **权重加载** | `load_weights_for_user` 将数值钳制到 `_WEIGHT_SPEC`，非有限/非数值回落到默认值，并投影到可行域（总和=1、每维在范围内）。`relevance=99 / recency=-5` 这类损坏行不再能让相关度反向打分 |
+| **fallback 反射提示词** | 中英文 `reflect` 模板补上必填 `confidence`（0.0–1.0），`ReflectionOutput.confidence` 为旧调用方提供 0.7 安全默认值 |
+| **测试** | v1.3.0 发布提交收集 280 个测试；本轮修复后为 **294 passed**。新增覆盖鉴权三态、旧 `user_memory` 的 v13 迁移升级、标签配对批量评分、反射提示词/模型 confidence、权重钳制与归一化、鉴权下隐藏 docs。`tests/test_storage.py` 仍为 57 例（删除原子性、TTL 安全、11 个读入口的持锁验证、loader 上限、`EXPLAIN QUERY PLAN` 索引断言、216 组合作用域差分、用 `conn.total_changes` 验证 FTS 触发器是否触发） |
 
 ### 已复现但**尚未修复**的缺陷
 
@@ -68,13 +74,7 @@
 
 | 项 | 实际行为 |
 |---|---|
-| **批量语义评分** | `_batch_score_inner` 仍取回复里前 N 个整数。模型把自己的 `[0] … [1] … [2]` 序号回显时，会被读成 `[0.0, 0.7, 0.1]` 而不是真实分数；回复过短则静默补 0 |
-| **权重加载** | `load_weights_for_user` 接受任意数值：`{'relevance': 99.0, 'recency': -5.0, …}` 原样载入（合计 94.34）。既不按 `_WEIGHT_SPEC` 做范围校验，也不归一化 |
-| **fallback 反射提示词** | `reflect` 模板（中英文）缺 `confidence` 字段，而 `ReflectionOutput.confidence` 为必填——按模板字面作答的回复会校验失败并退化为关键词抽取 |
 | **重试策略** | 永久性 4xx 仍以固定退避重试三次，且忽略 `Retry-After` |
-| **鉴权 fail-open** | `server.api_key` 写成未展开的 `${VAR}`（或该环境变量未设置）时，`verify_api_key` 只打一条告警并返回 `""`，随后放行所有请求。变量名拼错一个字母等于静默关闭鉴权，而不是启动失败 |
-
-> **残留已知失败：** `tests/test_core.py::TestReflection::test_reflect_with_llm` 因 `conftest.py` 提供了反射契约不接受的数据而失败。这是测试夹具缺陷，不是产品回归，另行跟踪。
 
 ---
 

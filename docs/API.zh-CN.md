@@ -23,9 +23,11 @@
 | `POST` | `/api/hooks/claude` | Claude Code Hook 端点（自动召回/落库；fail-open） |
 | `POST` | `/api/hooks/opencode` | OpenCode 插件端点（recall / briefing / store） |
 | `POST` | `/mcp` | MCP JSON-RPC 端点（远程；通知返回空 202）。配置 `server.api_key` 或 `ECHOMIND_API_KEY` 时与 `/api/*` 一样要求 `X-API-Key`（两者皆空时开放） |
-| `GET` | `/health` | 健康检查 |
-| `GET` | `/ready` | 就绪检查：必需表与最新 schema 齐全时 200，否则 503（v1.3.0） |
+| `GET` | `/health` | 仅 liveness、无需鉴权：返回 `status` 与 `storage`，不再暴露 DB 文件名或版本 |
+| `GET` | `/ready` | 就绪检查：必需表与最新 schema 齐全时 200，否则 503（v1.3.0）。`${VAR}` API key 引用未解析时返回 503 + `auth_misconfigured` |
 | `GET` | `/metrics` | Prometheus 文本指标：uptime、版本、记忆/FTS 行数、DB 字节数（v1.3.0） |
+
+> **鉴权模式：** `server.api_key` 显式为空（且无环境变量 key）= 关闭鉴权；字面量 key 或可解析的 `${VAR}` = 开启；未解析的 `${VAR}` = 配置错误：受保护 API/MCP/hook 路由返回 **401**，`/ready` 返回 **503**（`auth_misconfigured`），`/docs`、`/redoc`、`/openapi.json` 返回 **404**。拼错变量名不会再静默关闭鉴权。
 
 > **错误语义（v1.2.13+）：** `DELETE /api/memory/{type}/{id}` 对未知记忆类型返回 **400**（此前 500）。`/api/reflect` 在达到用户每日反思限额时返回 **429**，解析失败/低置信度返回 **400**——失败反思会退还配额槽位，不消耗每日限额。
 

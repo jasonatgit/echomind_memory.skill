@@ -32,7 +32,7 @@ Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
 ### Known gaps (accepted, tracked for v1.3.1)
 
 - **OverAnswer**: target is ≤0.20; v1.3.0 product-evidence value is **0.2778** (SQuAD2 bench verifier 0.2121). Release decision: accepted as an explicit known gap, not silently waived. Answer-shape/stronger verifier is v1.3.1 work.
-- **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full full-LME run did not complete in the available window.
+- **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full LongMemEval run did not complete in the available window.
 - **Coverage**: FTS mainly covers knowledge; experience/task still use legacy paths. Context is still stored as full JSON. Conflict/version resolution remains v1.4 work.
 - **Pro**: v1.3.0 does not add a measurable Pro advantage; pairing still shows parity/noise.
 
@@ -45,7 +45,7 @@ Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
 
 ### Follow-up defect fixes
 
-An independent audit of the v1.3.0 read path found defects the release benchmarks could not surface, because they degrade silently rather than lowering a score. The items below are fixed in the working tree; each was reproduced on a temporary database first, and the storage ones are covered by a regression test that was shown to fail against the unfixed code. Schema migration **v15** adds indexes only (no table or data change) and is applied idempotently on open.
+An independent audit of the v1.3.0 read path found defects the release benchmarks could not surface, because they degrade silently rather than lowering a score. The items below are fixed in the working tree; each was reproduced on a temporary database first, and the storage ones are covered by a regression test that was shown to fail against the unfixed code. Schema migration **v14** normalizes timestamp formats and **v15** adds indexes; migration 14 now checks column existence first, so a database upgraded from v1.2.22 whose `user_memory` predates `created_at` skips that one UPDATE instead of aborting the upgrade. Both migrations are applied idempotently on open.
 
 | Area | Change |
 |------|--------|
@@ -60,7 +60,13 @@ An independent audit of the v1.3.0 read path found defects the release benchmark
 | **Lexical fallback** | `search_knowledge_like` no longer evaluates its `LIKE` patterns twice (the second OR-chain filtered nothing, since the score already required ≥1 hit) and always produces well-formed SQL when no scope argument is supplied |
 | **FTS update trigger** | The knowledge FTS trigger is now `AFTER UPDATE OF content, id, user_id, project, profile, tags` with a `WHEN old IS NOT new` guard. Lifecycle updates (`trust_score`, `access_count`, `last_access_at`) fired on every retrieve and re-indexed unchanged text twice per row |
 | **Config robustness** | A config whose root node or a section is not a mapping no longer crashes construction or `get_section()`; the invalid section falls back to the documented defaults (`storage: [1,2,3]` and `retrieval: "oops"` both load cleanly) |
-| **Tests** | 201 → 280 collected (HEAD → working tree). `tests/test_storage.py` alone grows 21 → 57 (delete atomicity, TTL safety, lock acquisition on 11 read entry points, loader bounds, `EXPLAIN QUERY PLAN` index assertions, 216-combination scope differential, FTS trigger firing via `conn.total_changes`) |
+| **Legacy schema upgrade** | Migration 14 verifies that the target table/column exists before issuing its timestamp-normalizing `UPDATE`. A v1.2.22 database whose `user_memory` came from the old composite-PK rebuild has no `created_at`; that one statement is skipped instead of aborting the whole upgrade. The migration was exercised against a copy of the stage-0 v1.2.22 backup (`user_version=12`): it reached v15, kept all row counts, and left `user_memory` without a fabricated timestamp column |
+| **Auth fail-closed** | Authentication is now a three-state decision: explicit empty key = off; literal/resolvable key = on; `${VAR}` reference that resolves empty = `misconfigured`. In the misconfigured state every protected API/MCP/hook route returns 401, `/ready` returns 503 with `auth_misconfigured`, and the key comparison uses `hmac.compare_digest`. A typo in the variable name can no longer silently disable authentication |
+| **Liveness and docs exposure** | `/health` is liveness-only (`status`, `storage`) and no longer exposes the database filename or version. FastAPI's `/docs`, `/redoc`, and `/openapi.json` return 404 whenever auth is enabled or misconfigured; they remain available only in explicit no-auth mode |
+| **Batch semantic scoring** | `_batch_score_inner` now parses explicit `[i] score` labels by index, accepts plain space-separated replies when labels are absent, and falls back to per-item scoring on a count/label mismatch instead of silently zero-padding or reading prompt indexes as scores |
+| **Weight loading** | `load_weights_for_user` clamps numeric values to `_WEIGHT_SPEC`, replaces non-finite/non-numeric values with defaults, and projects the result onto the feasible region (sum = 1 and every dimension in range). A corrupt row such as `relevance=99 / recency=-5` can no longer reverse relevance scoring |
+| **Fallback reflection prompt** | The English and Chinese `reflect` templates now include required `confidence` (0.0–1.0), and `ReflectionOutput.confidence` has a safe 0.7 default for older callers |
+| **Tests** | The v1.3.0 release commit collected 280 tests; the follow-up fixes bring the suite to **294 passed**. New coverage includes auth fail-closed states, v13 migration-upgrade from a legacy `user_memory`, label-paired batch scoring, reflection prompt/model confidence, weight clamping/normalization, and hidden docs under auth. `tests/test_storage.py` remains at 57 (delete atomicity, TTL safety, lock acquisition on 11 read entry points, loader bounds, `EXPLAIN QUERY PLAN` index assertions, 216-combination scope differential, FTS trigger firing via `conn.total_changes`) |
 
 ### Defects reproduced but **not yet fixed**
 
@@ -68,13 +74,7 @@ These are confirmed with runnable reproductions and remain open, so the audit is
 
 | Item | Observed behaviour |
 |------|--------------------|
-| **Batch semantic scoring** | `_batch_score_inner` still collects the first N integers from the reply. A model that echoes its own `[0] … [1] … [2]` labels is read as `[0.0, 0.7, 0.1]` instead of the scored values, and a short reply is zero-padded silently |
-| **Weight loading** | `load_weights_for_user` accepts any numeric value: `{'relevance': 99.0, 'recency': -5.0, …}` loads verbatim (sum 94.34). No range check against `_WEIGHT_SPEC`, no renormalization |
-| **Fallback reflection prompt** | The `reflect` template (en and zh) omits `confidence`, while `ReflectionOutput.confidence` is required — a reply that follows the template exactly fails validation and degrades to keyword extraction |
-| **Retry policy** | Permanent 4xx responses are retried three times with fixed backoff and `Retry-After` is ignored |
-| **Auth fail-open** | If `server.api_key` is an unexpanded `${VAR}` (or the env var is unset), `verify_api_key` logs a warning and returns "" — every request is then allowed. A typo in the variable name silently disables authentication instead of failing closed |
-
-> **Residual known failure:** `tests/test_core.py::TestReflection::test_reflect_with_llm` fails on a `conftest.py` fixture that supplies data the reflection contract rejects. It is a test-harness defect, not a product regression, and is tracked separately.
+| **Retry policy** | Permanent 4xx responses are still retried three times with fixed backoff and `Retry-After` is ignored |
 
 ---
 

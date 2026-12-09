@@ -23,9 +23,11 @@
 | `POST` | `/api/hooks/claude` | Claude Code hook endpoint (automatic recall/store; fail-open) |
 | `POST` | `/api/hooks/opencode` | OpenCode plugin endpoint (recall / briefing / store) |
 | `POST` | `/mcp` | MCP JSON-RPC endpoint (Streamable HTTP; notifications return an empty 202). Requires the same `X-API-Key` as `/api/*` when `server.api_key` or `ECHOMIND_API_KEY` is configured (open when neither is set) |
-| `GET` | `/health` | Health check |
-| `GET` | `/ready` | Readiness: 200 only when required tables and latest schema are present; 503 otherwise (v1.3.0) |
+| `GET` | `/health` | Liveness only, no auth: returns `status` and `storage`; no DB filename or version |
+| `GET` | `/ready` | Readiness: 200 only when required tables and latest schema are present; 503 otherwise (v1.3.0). Returns 503 with `reason=auth_misconfigured` when a `${VAR}` API-key reference is unresolved |
 | `GET` | `/metrics` | Prometheus text metrics: uptime, version, memory/FTS rows, DB bytes (v1.3.0) |
+
+> **Auth modes:** an explicitly empty `server.api_key` (and no env key) means auth is off. A literal key or resolvable `${VAR}` enables it. An unresolved `${VAR}` is a misconfiguration: protected API/MCP/hook routes return **401**, `/ready` returns **503** (`auth_misconfigured`), and `/docs`, `/redoc`, `/openapi.json` return **404**. Auth is never silently disabled by a typo.
 
 > **Error semantics (v1.2.13+):** `DELETE /api/memory/{type}/{id}` returns **400** for an unknown memory type (previously 500). `/api/reflect` returns **429** when the per-user daily reflection limit is reached and **400** for a parse failure / low-confidence result — failed reflections refund their quota slot and never consume the daily limit.
 

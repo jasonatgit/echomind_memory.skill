@@ -88,6 +88,8 @@ export ECHOMIND_API_KEY="your-secret"
 
 设置任一后，`/api/*` 与 `/mcp` 都需要 `X-API-Key` 头。`server.api_key` 也支持环境变量引用，例如 `api_key: "${ECHOMIND_API_KEY}"`。
 
+如果引用的变量缺失或为空，服务仍会运行，但会 fail-closed：受保护路由返回 401，`/ready` 返回 503 + `auth_misconfigured`，`/docs`/`/openapi.json` 返回 404。若确实要关闭鉴权，请显式设置 `server.api_key: ""`。
+
 ---
 
 ### Claude Code / OpenCode 自动记忆（v1.2.21）
