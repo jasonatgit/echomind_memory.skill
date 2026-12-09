@@ -43,7 +43,7 @@ class ReflectionOutput(BaseModel):
         default="",
         description="Failure kind: knowledge_gap|invocation_miss|none",
     )
-    confidence: float = Field(..., ge=0, le=1)
+    confidence: float = Field(0.7, ge=0, le=1)
 
 
 class ReflectionRecord(BaseModel):

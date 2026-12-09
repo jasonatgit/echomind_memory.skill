@@ -126,7 +126,8 @@ en:
          knowledge_gap (the knowledge was missing) | invocation_miss (the knowledge
          exists but was not retrieved in time) | none
 
-      Respond in JSON format with keys: key_insights, user_preferences, procedural_rules, new_knowledge, primary_owner, failure_type
+      Respond in JSON format with keys: key_insights, user_preferences, procedural_rules, new_knowledge, primary_owner, failure_type, confidence
+      confidence is a number from 0.0 to 1.0 and is required.
       Never convert ambiguity into an attribution — use "none" when unsure.
     hermes_sysprompt: |
       [EchoMind Memory]
@@ -264,7 +265,8 @@ zh:
       6. 判定失败类型（failure_type）:
          knowledge_gap（知识缺失）| invocation_miss（知识存在但未及时被检索）| none
 
-      以 JSON 格式回复，键名为: key_insights, user_preferences, procedural_rules, new_knowledge, primary_owner, failure_type
+      以 JSON 格式回复，键名为: key_insights, user_preferences, procedural_rules, new_knowledge, primary_owner, failure_type, confidence
+      confidence 为 0.0–1.0 的数字，且为必填。
       不要把模糊性强行变成归因——不确定时用 "none"。
     hermes_sysprompt: |
       [EchoMind 记忆系统]
