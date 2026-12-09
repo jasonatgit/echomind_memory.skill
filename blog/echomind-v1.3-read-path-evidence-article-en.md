@@ -220,6 +220,17 @@ Seven cold starts in the production venv measured a median of about 1.9s and a m
 
 `<1.5s` is not reachable without changing the runtime or packaging model. v1.3.0 moves the target to `<2.5s` while keeping the ability to reject the v1.2.22 4–6s regression. This is not "lowering the bar"; it is putting the bar where it is reachable and still discriminative.
 
+### 6.3 Engineering acceptance beyond the benchmark
+
+Beyond the benchmark scores, v1.3.0 has four pre-release engineering checks:
+
+- **Full test suite: 294 passed.** Covers the read path, chunking, migrations, transaction isolation, auth, scoring, and reflection contracts.
+- **Legacy upgrade:** a stage-0 v1.2.22 backup copy (`user_version=12`) was upgraded to v15 with knowledge/context/user row counts unchanged. Migration 14 guards missing columns instead of fabricating `user_memory.created_at`.
+- **Health contract:** `/health` returns only `status` and `storage`; it no longer exposes the database filename or version. Readiness metadata lives behind `/ready`.
+- **Auth fail-closed:** an unresolved `${VAR}` no longer silently disables auth. Protected routes return 401, `/ready` returns 503 with `auth_misconfigured`, and `/docs`/`/openapi.json` are hidden whenever auth is on.
+
+These checks do not raise benchmark scores, but they decide whether v1.3.0 can be installed safely on existing data and existing deployments.
+
 ---
 
 ## 7. What the evaluation system still cannot answer
