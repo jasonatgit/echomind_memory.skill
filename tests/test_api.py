@@ -51,7 +51,8 @@ class TestHealth:
         assert resp.status_code == 200
         data = resp.json()
         assert data["status"] == "ok"
-        assert "version" in data
+        assert "version" not in data
+        assert "db" not in data
 
     def test_health_has_storage(self, client):
         resp = client.get("/health")
@@ -101,6 +102,18 @@ class TestApiKey:
             assert resp.status_code == 200
         else:
             pytest.skip("api_key is configured in this environment")
+
+    def test_docs_are_hidden_when_auth_is_enabled(self, client, monkeypatch):
+        import adapters.http_api as http_api_mod
+
+        class _Cfg:
+            def get_section(self, name):
+                assert name == "server"
+                return {"api_key": "secret", "host": "127.0.0.1"}
+
+        monkeypatch.setattr(http_api_mod, "get_config_manager", lambda: _Cfg())
+        assert client.get("/docs").status_code == 404
+        assert client.get("/openapi.json").status_code == 404
 
 
 class TestConfig:

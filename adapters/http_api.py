@@ -1,6 +1,7 @@
 # echomind_memory — FastAPI Service entry point (v2, SQLite)
 # Based on upstream update: github.com/jasonatgit/echomind_memory.skill
 
+import hmac
 import json
 import os
 import re
@@ -21,7 +22,7 @@ import uvicorn
 
 from core.memory_agent import MainMemoryAgent
 from core._reflective_version import get_echomind_version
-from core.config_manager import get_config_manager
+from core.config_manager import expand_env_value, get_config_manager, is_env_reference
 from core.provenance import normalize_origin_client
 from core.models.context import ContextMessage
 from core.storage.schema import LATEST_SCHEMA_VERSION, REQUIRED_TABLES
@@ -38,32 +39,89 @@ API_KEY_NAME = "X-API-Key"
 api_key_header = APIKeyHeader(name=API_KEY_NAME, auto_error=False)
 
 
+_AUTH_LOGGED: tuple | None = None
+
+
+def _auth_state() -> tuple[str, str, str]:
+    """Resolve the current auth mode without collapsing three states to two.
+
+    - ``off``: ``server.api_key`` is explicitly empty and no env key is set.
+    - ``on``: a literal key or a resolvable ``${VAR}`` reference is configured.
+    - ``misconfigured``: the config contains a ``${VAR}`` reference whose
+      variable is missing/empty. This must never silently become ``off``.
+    """
+    raw = get_config_manager().get_section("server").get("api_key", "")
+    if isinstance(raw, str):
+        raw = raw.strip()
+    if isinstance(raw, str) and raw:
+        if is_env_reference(raw):
+            resolved = expand_env_value(raw, "")
+            if not str(resolved).strip():
+                return "misconfigured", "", raw
+            return "on", str(resolved), raw
+        return "on", str(raw), raw
+
+    # Hermes v0.23 `memory setup` writes secrets to .env via env_var (the
+    # schema marks api_key secret), never to server.api_key. Read the env
+    # fallback so configuring the key only in .env still enables auth.
+    env_value = (os.environ.get("ECHOMIND_API_KEY", "")
+                 or os.environ.get("ECHOMIND_API_TOKEN", ""))
+    if env_value:
+        return "on", env_value, "ECHOMIND_API_KEY"
+    return "off", "", ""
+
+
+def _log_auth_state(mode: str, source: str) -> None:
+    """Log auth state transitions once instead of on every request."""
+    global _AUTH_LOGGED
+    state = (mode, source)
+    if state == _AUTH_LOGGED:
+        return
+    _AUTH_LOGGED = state
+    if mode == "misconfigured":
+        logger.error(
+            "server.api_key references %s but it is empty — refusing ALL "
+            "protected requests (fail-closed). Set the variable or set "
+            "server.api_key to \"\" to disable auth explicitly.", source)
+    elif mode == "off":
+        host = str(get_config_manager().get_section("server").get("host", ""))
+        if host and host not in ("127.0.0.1", "localhost", "::1"):
+            logger.warning(
+                "Authentication is disabled while listening on %s; bind to "
+                "loopback or configure server.api_key.", host)
+        else:
+            logger.info("Authentication disabled (server.api_key is empty)")
+    else:
+        logger.info("Authentication enabled (source=%s)", source)
+
+
+def _check_api_key(api_key: str | None, expected: str) -> str:
+    if not api_key:
+        raise HTTPException(status_code=403, detail="Missing API key header")
+    if not hmac.compare_digest(str(api_key), expected):
+        raise HTTPException(status_code=403, detail="Invalid or missing API key")
+    return api_key
+
+
 def verify_api_key(api_key: str = Depends(api_key_header)):
     # M-3 fix: read the api_key live from the config manager on every request
     # instead of using the module-level `cfg` snapshot taken at import time.
     # Otherwise /api/config/parameter and /api/config/reload hot-updates would
     # never take effect on authentication.
-    from core.config_manager import expand_env_value
-    raw = get_config_manager().get_section("server").get("api_key", "")
-    expected = expand_env_value(raw, "") if raw else ""
-    if not expected:
-        # Hermes v0.23 `memory setup` writes secrets to .env via env_var (the
-        # schema marks api_key secret), never to server.api_key. Read the env
-        # fallback so configuring the key only in .env still enables auth.
-        expected = (os.environ.get("ECHOMIND_API_KEY", "")
-                    or os.environ.get("ECHOMIND_API_TOKEN", ""))
-    if not expected:
-        logger.warning("API key not configured — authentication DISABLED")
-        return ""  # no key configured — allow all (backward compat)
-    if not api_key:
-        raise HTTPException(status_code=403, detail="Missing API key header")
-    if api_key != expected:
-        raise HTTPException(status_code=403, detail="Invalid or missing API key")
-    return api_key
+    mode, expected, source = _auth_state()
+    _log_auth_state(mode, source)
+    if mode == "off":
+        return ""  # explicit no-auth mode, backward compatible
+    if mode == "misconfigured":
+        raise HTTPException(
+            status_code=401,
+            detail="Server auth misconfigured: api_key env var is empty")
+    return _check_api_key(api_key, expected)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _log_auth_state(*_auth_state()[:2])
     memory_agent.enable_persistence()
     yield
     # P1-10 (v1.2.16 audit): the shutdown previously skipped the reflection
@@ -88,6 +146,12 @@ cors_origins = cfg.get("cors_origins", ["http://localhost:8005"])
 app.add_middleware(CORSMiddleware, allow_origins=cors_origins, allow_methods=["GET", "POST", "DELETE"], allow_headers=["Content-Type", "X-API-Key"])
 
 _STARTED_AT = time.time()
+
+# Interactive API docs are useful in local no-auth mode, but must not stay
+# public when a key is configured. They are served by FastAPI outside the
+# route dependency graph, so the middleware below hides them (404) whenever
+# auth is enabled or misconfigured.
+_DOC_PATHS = {"/docs", "/redoc", "/openapi.json"}
 _METRIC_REQUESTS = defaultdict(int)
 _METRIC_DURATION = defaultdict(float)
 _REQUEST_ID_RE = re.compile(r"^[A-Za-z0-9._:-]{1,128}$")
@@ -111,6 +175,10 @@ _METRIC_TABLES = {
 
 @app.middleware("http")
 async def _request_id_metrics(request: Request, call_next):
+    if request.url.path.rstrip("/") in _DOC_PATHS:
+        mode, _, _ = _auth_state()
+        if mode != "off":
+            return JSONResponse(status_code=404, content={"detail": "Not Found"})
     supplied_rid = request.headers.get("X-Request-ID", "")
     rid = (supplied_rid if _REQUEST_ID_RE.fullmatch(supplied_rid)
            else uuid.uuid4().hex)
@@ -154,13 +222,24 @@ def _readiness_snapshot(db) -> Dict[str, Any]:
 # ── Health ──
 @app.get("/health")
 async def health():
-    return {"status": "ok", "storage": "sqlite",
-            "db": os.path.basename(str(memory_agent.db.db_path)),
-            "version": get_echomind_version()}
+    # Liveness only: this endpoint is intentionally unauthenticated. Version,
+    # schema, and database metadata live behind auth (/ready or diagnostics).
+    return {"status": "ok", "storage": "sqlite"}
 
 
 @app.get("/ready")
-def ready(auth=Depends(verify_api_key)):
+def ready(api_key: str = Depends(api_key_header)):
+    mode, expected, source = _auth_state()
+    _log_auth_state(mode, source)
+    if mode == "misconfigured":
+        # Readiness must stay reachable without a valid key: no key can be
+        # valid while the configured reference is unresolved, and this is the
+        # signal operators need to diagnose the fail-closed state.
+        return JSONResponse(
+            status_code=503,
+            content={"status": "not_ready", "reason": "auth_misconfigured"})
+    if mode == "on":
+        _check_api_key(api_key, expected)
     try:
         snapshot = _readiness_snapshot(memory_agent.db)
         payload = {"version": get_echomind_version(), "storage": "sqlite",

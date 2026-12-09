@@ -28,6 +28,11 @@ def expand_env_value(value: Any, default: str = "") -> Any:
     return os.environ.get(stripped[2:-1], default)
 
 
+def is_env_reference(value: Any) -> bool:
+    """True if *value* is an entire ``${VAR}`` reference."""
+    return isinstance(value, str) and bool(_ENV_REF_RE.match(value.strip()))
+
+
 def _resolve_config_path(explicit_path: Optional[str] = None) -> str:
     if explicit_path:
         return os.path.expanduser(explicit_path)
