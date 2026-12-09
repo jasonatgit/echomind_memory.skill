@@ -53,7 +53,7 @@ pip install -r requirements.txt
 
 ```bash
 curl http://localhost:8005/health
-# 预期返回: {"status": "ok", "version": "1.2.2"}
+# 预期返回: {"status": "ok", "storage": "sqlite"}
 ```
 
 ---

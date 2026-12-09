@@ -1,8 +1,8 @@
 # EchoMind Changelog
 
-## v1.3.0 — Read Path, Chunking & Evidence Signal (2026-12-04)
+## v1.3.0 — Read Path, Chunking & Evidence Signal (2026-12-09)
 
-Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
+Minor release. Schema migrations v13 → v15. 201 → **294 tests**.
 
 ### Highlights
 
@@ -34,7 +34,11 @@ Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
 - **OverAnswer**: target is ≤0.20; v1.3.0 product-evidence value is **0.2778** (SQuAD2 bench verifier 0.2121). Release decision: accepted as an explicit known gap, not silently waived. Answer-shape/stronger verifier is v1.3.1 work.
 - **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full LongMemEval run did not complete in the available window.
 - **Coverage**: FTS mainly covers knowledge; experience/task still use legacy paths. Context is still stored as full JSON. Conflict/version resolution remains v1.4 work.
-- **Pro**: v1.3.0 does not add a measurable Pro advantage; pairing still shows parity/noise.
+
+### Breaking / behavioral changes
+
+- `/health` is now liveness-only and no longer returns `db` or `version`; use `/ready` for readiness metadata. This changes the public health-check contract.
+- If `server.api_key` is a `${VAR}` reference that resolves empty, the service now fails closed: protected API/MCP/hook routes return **401**, `/ready` returns **503** with `auth_misconfigured`, and `/docs`, `/redoc`, `/openapi.json` return **404**. An explicitly empty key still disables auth.
 
 ### Migration / compatibility
 
@@ -45,7 +49,7 @@ Minor release. Schema migrations v13 → v15. 201 → **280 tests**.
 
 ### Follow-up defect fixes
 
-An independent audit of the v1.3.0 read path found defects the release benchmarks could not surface, because they degrade silently rather than lowering a score. The items below are fixed in the working tree; each was reproduced on a temporary database first, and the storage ones are covered by a regression test that was shown to fail against the unfixed code. Schema migration **v14** normalizes timestamp formats and **v15** adds indexes; migration 14 now checks column existence first, so a database upgraded from v1.2.22 whose `user_memory` predates `created_at` skips that one UPDATE instead of aborting the upgrade. Both migrations are applied idempotently on open.
+An independent audit of the v1.3.0 read path found defects the release benchmarks could not surface, because they degrade silently rather than lowering a score. The items below are fixed in the follow-up commits; each was reproduced on a temporary database first, and the storage ones are covered by a regression test that was shown to fail against the unfixed code. Schema migration **v14** normalizes timestamp formats and **v15** adds indexes; migration 14 now checks column existence first, so a database upgraded from v1.2.22 whose `user_memory` predates `created_at` skips that one UPDATE instead of aborting the upgrade. Both migrations are applied idempotently on open.
 
 | Area | Change |
 |------|--------|
