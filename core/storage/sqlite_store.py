@@ -48,6 +48,35 @@ _LOAD_LIMIT = 5000
 # Canonical stored timestamp shape (see _norm_ts).
 _TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$")
 
+# Migration 14 is a list of ``UPDATE <table> SET <column> = ...`` statements.
+# A table upgraded through the old v3 user_memory rebuild can predate the
+# column the migration wants to normalize (the production v13 database lacks
+# ``user_memory.created_at``). Detect that target from the statement itself so
+# the migration can skip a column that never existed instead of aborting the
+# whole upgrade with ``no such column``.
+_MIGRATION_UPDATE_RE = re.compile(
+    r"^\s*UPDATE\s+([A-Za-z_][A-Za-z0-9_]*)\s+SET\s+([A-Za-z_][A-Za-z0-9_]*)\s*=",
+    re.IGNORECASE,
+)
+
+
+def _update_targets_missing_column(conn: sqlite3.Connection, stmt: str) -> bool:
+    """True when *stmt* updates a table/column that does not exist.
+
+    Only used by migration 14 (timestamp normalization). A missing table or
+    column carries no malformed value to normalize, so skipping it is safer
+    than aborting the upgrade or inventing a synthetic column.
+    """
+    match = _MIGRATION_UPDATE_RE.match(stmt or "")
+    if not match:
+        return False
+    table, column = match.groups()
+    try:
+        cols = {row[1] for row in conn.execute(f'PRAGMA table_info("{table}")')}
+    except sqlite3.DatabaseError:
+        return True
+    return column not in cols
+
 # FTS5's unicode61 tokenizer treats a contiguous Chinese phrase as one token.
 # These terms are intentionally local to the storage layer: they are the
 # English words that otherwise make an OR query match almost every row.
@@ -599,6 +628,12 @@ class SqliteStore:
                     if version <= current:
                         continue
                     for stmt in stmts:
+                        if (version == 14
+                                and _update_targets_missing_column(self._conn, stmt)):
+                            logger.warning(
+                                "Migration v%d skip missing column: %s",
+                                version, stmt.split()[1])
+                            continue
                         try:
                             self._conn.execute(stmt)
                         except sqlite3.OperationalError as e:
