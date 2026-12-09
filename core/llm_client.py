@@ -217,6 +217,10 @@ class LLMClient:
                             query=query, items_text=items_text)
         if not prompt:
             return [0.0] * len(items)
+        def _per_item():
+            return [self.score(query, _get_text(item, i), lang)
+                    for i, item in enumerate(items)]
+
         try:
             raw = self.chat(
                 prompt,
@@ -224,17 +228,37 @@ class LLMClient:
                 temperature=self._semantic_temperature,
                 max_tokens=len(items) * 3 + 5,
             )
-            scores = []
-            for token in re.findall(r'\b(?:10|[0-9])\b', raw):
-                s = int(token)
-                scores.append(min(max(s, 0), 10) / 10.0)
-            # Pad or truncate to match items length
-            while len(scores) < len(items):
-                scores.append(0.0)
-            return scores[:len(items)]
+            # Prefer explicit labels. Models often echo the prompt's ``[0]``
+            # prefixes; treating those as scores produced [0.0, 0.2, 0.1] for
+            # a reply like "[0] 7 [1] 3 [2] 9".
+            pairs = re.findall(
+                r"\[(\d+)\]\s*[:=]?\s*([0-9]+(?:\.[0-9]+)?)", raw)
+            if pairs:
+                labeled = [None] * len(items)
+                for idx_text, score_text in pairs:
+                    idx = int(idx_text)
+                    if 0 <= idx < len(items) and labeled[idx] is None:
+                        labeled[idx] = min(max(float(score_text), 0.0), 10.0) / 10.0
+                if all(score is not None for score in labeled):
+                    return [float(score) for score in labeled]
+                logger.warning(
+                    "Batch semantic score label mismatch: expected=%d got=%d",
+                    len(items), sum(score is not None for score in labeled))
+                return _per_item()
+
+            tokens = re.findall(
+                r"(?<![\d.])(10(?:\.\d+)?|[0-9](?:\.\d+)?)(?![\d.])", raw)
+            if len(tokens) >= len(items):
+                return [min(max(float(token), 0.0), 10.0) / 10.0
+                        for token in tokens[:len(items)]]
+
+            logger.warning(
+                "Batch semantic score count mismatch: expected=%d got=%d",
+                len(items), len(tokens))
+            return _per_item()
         except Exception as e:
             logger.debug("Batch semantic score failed, falling back: %s", e)
-            return [self.score(query, _get_text(item, i), lang) for i, item in enumerate(items)]
+            return _per_item()
 
 
 # ── module-level singleton ──────────────────────────────────────

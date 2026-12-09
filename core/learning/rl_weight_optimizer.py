@@ -609,14 +609,34 @@ class RLWeightOptimizer:
                 self.weights = self._default_weights()
                 self.ema_weights = self.weights.copy()
                 return self.ema_weights.copy()
-            # Schema-complete any missing / non-numeric dimensions.
+            # Schema-complete missing/non-numeric dimensions, clamp numeric
+            # values to their declared range, then project onto the feasible
+            # region (sum == 1 and every dimension inside _WEIGHT_SPEC).
+            # Loading a hand-edited DB row like relevance=99 / recency=-5 must
+            # never make relevance score in reverse.
             defaults = self._default_weights()
             completed = {}
+            adjusted = False
             for k in self._WEIGHT_KEYS:
                 v = weights.get(k)
-                completed[k] = float(v) if isinstance(v, (int, float)) else defaults[k]
+                lo, hi = self._WEIGHT_SPEC[k]["range"]
+                if (isinstance(v, (int, float))
+                        and math.isfinite(float(v))):
+                    value = max(lo, min(hi, float(v)))
+                    if abs(value - float(v)) > 1e-9:
+                        adjusted = True
+                else:
+                    value = defaults[k]
+                    if v is not None:
+                        adjusted = True
+                completed[k] = value
+            if adjusted:
+                logger.warning(
+                    "load_weights_for_user: clamped/normalized invalid weights "
+                    "for user=%s", user_id or self._active_user_id)
             self.weights = completed
-            self.ema_weights = completed.copy()
+            self._project_simplex(update_weights=True)
+            self.ema_weights = self.weights.copy()
             return self.ema_weights.copy()
 
     def _default_weights(self) -> Dict[str, float]:

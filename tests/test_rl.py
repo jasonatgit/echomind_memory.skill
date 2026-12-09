@@ -120,6 +120,23 @@ def test_load_weights_copies_not_shares():
     assert opt.weights["relevance"] == 0.4  # optimizer holds its own copy
 
 
+def test_load_weights_clamps_and_normalizes_corrupt_values():
+    opt = _optimizer()
+    opt.load_weights_for_user({
+        "relevance": 99.0,
+        "recency": -5.0,
+        "frequency": 0.0,
+        "explicit_feedback": 0.0,
+        "trust_score": 0.0,
+    })
+    assert abs(sum(opt.weights.values()) - 1.0) < 1e-6
+    for key in RLWeightOptimizer._WEIGHT_KEYS:
+        lo, hi = RLWeightOptimizer._WEIGHT_SPEC[key]["range"]
+        assert lo - 1e-9 <= opt.weights[key] <= hi + 1e-9
+    assert opt.weights["relevance"] <= 0.5
+    assert opt.weights["recency"] >= 0.15
+
+
 # ── M-4: RCW must not freeze a weight dimension ─────────────────────
 
 def test_rcw_returns_nonzero_when_mapped_source_absent():
