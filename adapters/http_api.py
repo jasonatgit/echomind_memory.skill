@@ -284,6 +284,54 @@ def metrics(auth=Depends(verify_api_key)):
         lines.append(f'echomind_db_bytes {os.path.getsize(memory_agent.db.db_path)}')
     except (OSError, TypeError):
         pass
+    # RL / self-learning health.
+    #
+    # Without this, the only externally visible sign that learning is running
+    # is that /api/memory/feedback returns 200. Weight drift, hit rate and
+    # divergence are all computed already (RLWeightOptimizer._compute_divergence,
+    # hit_history, the paired gate) but were unreachable from outside the
+    # process, so "is it learning or just moving?" could not be answered.
+    # Emitted per-user because weights are per-user; a multi-user deployment
+    # should scrape with aggregation rather than emit thousands of series.
+    try:
+        opt = memory_agent.rl_optimizer
+        with opt._lock:
+            weights = dict(opt.get_current_weights())
+        lines += [
+            "# HELP echomind_rl_weight Learned RL weight by dimension",
+            "# TYPE echomind_rl_weight gauge",
+        ]
+        for dim, val in weights.items():
+            lines.append(f'echomind_rl_weight{{dimension="{dim}"}} {float(val):.6f}')
+        lines += [
+            "# HELP echomind_rl_update_count Number of weight updates applied",
+            "# TYPE echomind_rl_update_count counter",
+            f"echomind_rl_update_count {int(opt.update_counter)}",
+            "# HELP echomind_rl_divergence KL divergence from the last policy snapshot",
+            "# TYPE echomind_rl_divergence gauge",
+        ]
+        try:
+            lines.append(f"echomind_rl_divergence {float(opt._compute_divergence()):.6f}")
+        except Exception as exc:
+            logger.debug("metrics: divergence failed: %s", exc)
+    except Exception as e:
+        logger.debug("metrics: rl block failed: %s", e)
+    try:
+        row = memory_agent.db._conn.execute(
+            "SELECT COUNT(*), SUM(hit) FROM hit_history").fetchone()
+        total = int(row[0] or 0)
+        hits = int(row[1] or 0)
+        lines += [
+            "# HELP echomind_hit_history_total Recorded retrieval outcomes",
+            "# TYPE echomind_hit_history_total gauge",
+            f"echomind_hit_history_total {total}",
+            "# HELP echomind_hit_rate Share of retrievals that hit",
+            "# TYPE echomind_hit_rate gauge",
+        ]
+        if total:
+            lines.append(f"echomind_hit_rate {hits / total:.6f}")
+    except Exception as e:
+        logger.debug("metrics: hit history failed: %s", e)
     lines += [
         "# HELP echomind_requests_total HTTP requests",
         "# TYPE echomind_requests_total counter",

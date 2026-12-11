@@ -1,5 +1,27 @@
 # EchoMind Changelog
 
+## v1.3.1 — Reflection Gate Fix, Offline Replay & RL Observability (2026-12-11)
+
+Patch release. No schema migration. **294 → 304 tests**.
+
+### Fixes
+
+| Area | Change |
+|------|--------|
+| **Reflection gate discarded reflections** | The admission gate returned early whenever the evidence window was empty, skipping the whole "consume the reflection" block below it. With `reflection.gate_enabled` on, reflections therefore vanished — no semantic merge, no preference update, nothing persisted — instead of merely declining to admit new knowledge. Abstaining on admission and discarding the result are now separate decisions. The regression test is shown to fail against the old early return |
+
+### Self-learning
+
+| Area | Change |
+|------|--------|
+| **Offline replay** | `RLWeightOptimizer.replay()` / `compare_replays()` re-run a feedback log on a throwaway optimizer, so sweeping `learning_rate` / `decay_factor` never mutates the live policy. The real update path calls `snapshot_policy()` and advances the LR/exploration schedules and per-user history; replaying on the shared instance would corrupt the very trajectory it is meant to measure |
+| **RL observability** | `/metrics` now exposes per-dimension weights (`echomind_rl_weight`), `echomind_rl_update_count`, `echomind_rl_divergence` and `echomind_hit_rate`. Whether learning was progressing or merely oscillating was previously unobservable from outside the process |
+
+### Documentation
+
+- Core9 suite table (9 datasets, 1,945 queries) added to both changelogs and both read-path articles. Both columns are frozen baselines run from a `git archive` of the release tag, so the two sides differ only in product code.
+- Records three previously undisclosed gaps: the near-duplicate precision regression (0.5984 → 0.8197, accepted as a recall/precision trade-off with its causal evidence — disabling FTS recovers 0.5861 but costs nDCG@10 0.9745 → 0.8744, and reciprocal-rank fusion was tested and rejected at 0.8238), abstention never being measured end-to-end (`abstention_failure_rate` 1.0000 across v1.2.22 and v1.3.0), and chunked-ingestion throughput decaying ~11× on untruncated LongMemEval input (~9.5 chunks per item).
+
 ## v1.3.0 — Read Path, Chunking & Evidence Signal (2026-12-09)
 
 Minor release. Schema migrations v13 → v15. 201 → **294 tests**.
@@ -27,10 +49,49 @@ Minor release. Schema migrations v13 → v15. 201 → **294 tests**.
 | BEIR p95 | ~110ms | **76.7ms** |
 | startup (production venv, median; target <2.5s) | 4–6s | **~1.9s** |
 
+#### Core9 suite (9 datasets × 1,945 queries)
+
+`memory_native` above covers one layer; the table below is the whole Core9
+suite averaged across all nine datasets (recall/nDCG/hit are computed over the
+1,578 queries that carry gold labels; the rest are negative or abstention
+cases). Both columns are
+frozen baselines run from a `git archive` of the release tag
+(`oss-v1.2.22-r0.5`, `oss-v1.3.0-final-r0.5`), so the two sides differ only in
+product code.
+
+| Metric | v1.2.22 | v1.3.0 | Δ |
+|---|---:|---:|---:|
+| recall@10 | 0.6006 | **0.7912** | +0.1906 |
+| nDCG@10 | 0.4279 | **0.6610** | +0.2331 |
+| MRR | 0.3885 | **0.6400** | +0.2515 |
+| hit@10 | 0.6569 | **0.8447** | +0.1877 |
+| long-gold recall@10 | 0.5582 | **0.9021** | +0.3439 |
+| answer_support@5 | 0.4550 | 0.4769 | +0.0218 |
+| near-duplicate false-top1 | 0.5984 | 0.8197 | **+0.2213 (worse)** |
+
+Per-dataset recall@10 gains: BEIR 0.3141 → 0.6453 (+105%), LongMemEval
+0.4537 → 0.8218 (+81%), PerLTQA 0.5352 → 0.8303 (+55%), LOCOMO 0.2970 →
+0.4569 (+54%), RULER-NIAH 0.5000 → 0.7667 (+53%).
+
+The near-duplicate row is a real trade-off, not noise: the same 400-item
+QQP+PAWS set, the same 244 negative pairs, and a deterministic split on both
+sides. A paired Wilcoxon test over those 244 pairs gives p < 1e-4 with a mean
+shift of −0.234, and running the same tag with `retrieval.engine=legacy`
+returns the rate to **0.5861** while dropping nDCG@10 to 0.8744. The cause is
+candidate generation, not result fusion: BM25 orders by surface overlap, so a
+near-duplicate that is lexically close but semantically unrelated can outrank
+the correct item. An earlier hypothesis that the two candidate lists were
+merged without normalization was tested by replacing the merge with
+reciprocal-rank fusion; it left the rate at 0.8238, i.e. unchanged within
+noise. Closing this gap needs near-duplicate suppression, which is v1.4 work.
+
 **Startup target change (<1.5s → <2.5s):** seven cold starts of the v1.3.0 working tree in the production venv measured a median of ~1.9s and a max of ~2.1s on the test host. The remaining time is the fixed process-start floor — Python/plugin imports, config parsing, SQLite open/migration/PRAGMA and FTS readiness — not retrieval, so <1.5s was not attainable without a different runtime/packaging model. <2.5s still rejects the v1.2.22 4–6s regression and leaves headroom for slower hosts. The benchmark's `startup_ms` includes harness setup, so it is reported separately rather than used as the release gate.
 
 ### Known gaps (accepted, tracked for v1.3.1)
 
+- **Near-duplicate precision**: Core9 `near-duplicate false-top1` rises 0.5984 → **0.8197** (lower is better). Accepted with the recall gain above rather than silently omitted: disabling FTS recovers 0.5861 but costs nDCG@10 0.9745 → 0.8744 on the same set. Proper fix (near-duplicate suppression in candidate generation) is v1.4.
+- **Abstention**: Core9 `abstention_failure_rate` is **1.0000** in both v1.2.22 and v1.3.0 — the system never returns an empty result set. The product already computes `evidence.sufficiency` and `abstain_recommended`, but `/api/memory/retrieve` nests them and the benchmark's abstention counter does not read that field, so abstention has never been measured end-to-end. Wiring it up is v1.3.1 work.
+- **Chunked-ingestion throughput**: with build-time truncation disabled (`clip_chars=100000`), LongMemEval items split into **~9.5 chunks each** (2,250 parents → 21,400 rows, avg 1,097 chars/chunk, 215 MB DB) and ingest throughput decayed roughly 11× from the first half to the second. Core9 does not hit this because its LongMemEval input is still built at 2k (one chunk per item). Needs profiling before long-document deployments are recommended.
 - **OverAnswer**: target is ≤0.20; v1.3.0 product-evidence value is **0.2778** (SQuAD2 bench verifier 0.2121). Release decision: accepted as an explicit known gap, not silently waived. Answer-shape/stronger verifier is v1.3.1 work.
 - **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full LongMemEval run did not complete in the available window.
 - **Coverage**: FTS mainly covers knowledge; experience/task still use legacy paths. Context is still stored as full JSON. Conflict/version resolution remains v1.4 work.

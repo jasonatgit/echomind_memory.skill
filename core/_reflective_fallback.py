@@ -303,36 +303,40 @@ def _process_reflection(
             if not items:
                 logger.info(
                     "reflection gate: no observed knowledge entries — "
-                    "abstaining (no evidence to gate a merge)")
+                    "abstaining on ADMISSION only; the reflection itself is "
+                    "still consumed below")
                 output["gate"] = {
                     "accept": False, "status": "insufficient",
                     "reason": "no observed entries in the gate", "n_items": 0}
-                return output
-            # With observed entries present, gate each KNOWLEDGE-MERGE candidate
-            # against the same entry before/after. The observed-access_count
-            # scores carry the "was this entry useful" signal; a rewrite is
-            # admitted only when it does not regress the evidence we hold.
-            # One item (or all-identical diffs) is below the resolution of the
-            # test — keep abstaining rather than admit on noise.
-            if len(items) < 2:
+                # NOTE: deliberately NOT returning here. An earlier version
+                # returned the output early, which skipped the whole
+                # "consume the reflection" block below — so enabling the gate
+                # made reflections *disappear* (no semantic merge, no
+                # preference update, nothing persisted) instead of merely
+                # declining to admit new knowledge. Abstaining on admission and
+                # discarding the reflection are different decisions; only the
+                # former is what a gate means.
+            elif len(items) < 2:
                 logger.info(
                     "reflection gate: too few observed entries (n=%d) to "
-                    "resolve the paired test — abstaining", len(items))
+                    "resolve the paired test — abstaining on admission",
+                    len(items))
                 output["gate"] = {
                     "accept": False, "status": "insufficient",
-                    "reason": f"only {len(items)} observed entry", "n_items": len(items)}
-                return output
-            verdict = held_out_paired_gate(
-                items, items,
-                reg_cap=gate_reg_cap, n_boot=gate_n_boot)
-            # With identical sides the diffs are all zero, so this gate cannot
-            # get far enough to reject on a real comparison — the honest
-            # verdict is "evidence not yet measured": abstain.
-            verdict["status"] = "not_significant"
-            verdict["reason"] = (
-                "post-merge evidence not yet measured — abstaining (see "
-                "_maybe_verify_improvement for the post-merge check)")
-            output["gate"] = verdict
+                    "reason": f"only {len(items)} observed entry",
+                    "n_items": len(items)}
+            else:
+                verdict = held_out_paired_gate(
+                    items, items,
+                    reg_cap=gate_reg_cap, n_boot=gate_n_boot)
+                # With identical sides every diff is zero, so this comparison
+                # cannot reject on real evidence — the honest verdict is
+                # "evidence not yet measured", not "significant".
+                verdict["status"] = "not_significant"
+                verdict["reason"] = (
+                    "post-merge evidence not yet measured — abstaining (see "
+                    "_maybe_verify_improvement for the post-merge check)")
+                output["gate"] = verdict
         except Exception as e:
             # Gate failure must never block the reflection pipeline.
             logger.warning("reflection gate failed (open path): %s", e)

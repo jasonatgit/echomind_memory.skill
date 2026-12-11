@@ -725,6 +725,85 @@ class RLWeightOptimizer:
         with self._lock:
             return self.ema_weights.copy()
 
+    def replay(self, feedbacks: List[FeedbackRecord], *,
+               weights_init: Dict[str, float] = None,
+               learning_rate: float = None,
+               decay_factor: float = None,
+               flush_size: int = 10) -> Dict:
+        """Replay a feedback log offline and return the resulting policy.
+
+        Exists to make the learning loop EVALUABLE rather than merely running.
+        The online path can only compare "this window's hit rate" against a
+        baseline drawn from live traffic, so it cannot answer a counterfactual
+        question such as "would learning_rate=0.02 have produced a better
+        policy on the feedback we already have?". Replaying the same log under
+        two settings answers it.
+
+        The replay runs on a THROWAWAY optimizer instance. That matters: the
+        real update path calls snapshot_policy(), advances the LR/exploration
+        schedule and appends to the per-user history, so replaying on ``self``
+        would corrupt the live learning trajectory while "just measuring".
+
+        Returns the resulting weights plus a per-flush trajectory so a caller
+        can see oscillation rather than only the endpoint.
+        """
+        init = dict(weights_init or self._default_weights())
+        sim = RLWeightOptimizer(
+            initial_weights=init,
+            learning_rate=learning_rate if learning_rate is not None
+            else self.base_lr,
+            decay_factor=decay_factor if decay_factor is not None
+            else self.decay_factor,
+            max_buffer_size=max(int(flush_size), 1),
+        )
+        # Mirror the live policy's starting EMA so the comparison is between
+        # "same start, different hyper-parameters", not between two starts.
+        sim.weights = dict(init)
+        sim.ema_weights = dict(init)
+
+        trajectory: List[Dict] = []
+        log = list(feedbacks or [])
+        for i, fb in enumerate(log, start=1):
+            sim.add_feedback(fb)
+            if i % max(int(flush_size), 1) == 0:
+                trajectory.append({
+                    "step": i,
+                    "weights": {k: round(v, 6) for k, v in sim.weights.items()},
+                    "divergence": round(sim._compute_divergence(), 6),
+                })
+
+        # A log shorter than one flush leaves the buffer unapplied; flush it so
+        # the reported weights reflect ALL feedback, not just the full batches.
+        pending = sum(len(b) for b in sim.feedback_buffers.values())
+        if pending:
+            for uid in list(sim.feedback_buffers):
+                sim._update_weights(user_id=uid)
+            trajectory.append({
+                "step": len(log),
+                "weights": {k: round(v, 6) for k, v in sim.weights.items()},
+                "divergence": round(sim._compute_divergence(), 6),
+            })
+
+        return {
+            "n_feedback": len(log),
+            "learning_rate": sim.base_lr,
+            "decay_factor": sim.decay_factor,
+            "initial": {k: round(v, 6) for k, v in init.items()},
+            "final": sim.get_current_weights(),
+            "final_weights_raw": {k: round(v, 6) for k, v in sim.weights.items()},
+            "trajectory": trajectory,
+        }
+
+    def compare_replays(self, feedbacks: List[FeedbackRecord],
+                        configs: List[Dict]) -> List[Dict]:
+        """Replay one log under several hyper-parameter sets.
+
+        Convenience wrapper so a caller can sweep learning_rate / decay_factor
+        without hand-building a legend. Each config is fed to ``replay``, and
+        the results are returned in the same order.
+        """
+        return [self.replay(feedbacks, **cfg) for cfg in (configs or [])]
+
     MIN_VERIFY_TASKS = 20
 
     @staticmethod

@@ -189,6 +189,22 @@ v1.3.0 was not accepted by finding a few favorable numbers after release. It use
 | BEIR p95 | ~110ms | **76.7ms** |
 | startup (production venv) | 4–6s | **~1.9s** |
 
+Full Core9 (9 datasets, 1,945 queries; both columns are frozen baselines run from a `git archive` of the release tag):
+
+| Metric | v1.2.22 | v1.3.0 | Δ |
+|---|---:|---:|---:|
+| recall@10 | 0.6006 | **0.7912** | +0.1906 |
+| nDCG@10 | 0.4279 | **0.6610** | +0.2331 |
+| MRR | 0.3885 | **0.6400** | +0.2515 |
+| long-gold recall@10 | 0.5582 | **0.9021** | +0.3439 |
+| near-duplicate false top-1 | 0.5984 | 0.8197 | **+0.2213 (worse)** |
+
+Per dataset the recall gain is easier to read: BEIR 0.3141 → 0.6453, LongMemEval 0.4537 → 0.8218, PerLTQA 0.5352 → 0.8303, LOCOMO 0.2970 → 0.4569.
+
+**One metric genuinely got worse, and it belongs on the record.** Near-duplicate false-top1 rose 0.5984 → 0.8197 on the same 400-item QQP+PAWS set with the same 244 negative pairs and a deterministic split on both sides; a paired Wilcoxon over those 244 pairs gives p < 1e-4. We isolated the cause with `retrieval.engine=legacy`: switching FTS off returns the rate to **0.5861** but costs nDCG@10 0.9745 → 0.8744. So the source is candidate generation (BM25 ordering by surface overlap), not result fusion. We also tested and rejected the competing hypothesis — that the two candidate lists were merged without normalization — by replacing the merge with reciprocal-rank fusion; the rate stayed at 0.8238, i.e. unchanged within noise.
+
+The honest reading: this is a structural trade of near-duplicate discrimination for recall, not a bug that can be tidied away. Closing it needs near-duplicate suppression, which is v1.4 work.
+
 What this says:
 
 - **The recall gain is structural.** Chunking plus DB-side retrieval brings more evidence into the candidate set instead of relying on the in-memory window.
