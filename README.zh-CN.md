@@ -69,13 +69,16 @@
 ### 读路径、分块与证据（v1.3.0+）
 | 功能 | 说明 |
 |------|------|
-| **FTS5/BM25 检索** | 知识从 SQLite FTS5 查询，按 user/project/profile 过滤、tag 下推、parent 去重；`retrieval.engine=legacy` 可回退，中文走 DB n-gram LIKE |
+| **FTS5/BM25 检索** | 知识从 SQLite FTS5 查询，按 user/project/profile 过滤、tag 下推、parent 去重；`retrieval.engine=legacy` 可回退；中文查询走 FTS5 `trigram`（短于 3 字符回退 DB n-gram LIKE） |
+| **全表 FTS5（v1.3.2+）** | 除 knowledge 外，DB 侧 FTS5 覆盖 `experience` / `task` / `research` / `notes` / `transcripts`（`*_fts` + `*_fts_trigram`，启动幂等构建；`retrieval.fts_all_tables=false` 可回退 legacy/LIKE） |
 | **分块** | 长知识先分块后存储（代码块保护），带 `parent_id/chunk_index/chunk_total`；旧 2k/4k 前缀去重 |
+| **近重复候选抑制（v1.3.2+）** | 同租户/project/profile 作用域内按 SimHash + Jaccard 聚类，在评分前折叠近重复改写；代表优先 chunk-0 / 查询覆盖度高 / trust 高，丢弃 id 记录于 `near_dup_ids`；`retrieval.near_dup.enabled` 可开关 |
 | **证据信号** | `retrieve` 返回 `evidence`（sufficiency/coverage/abstain_recommended/reason/support_ids）；HTTP、MCP、Hermes 与 Hermes prefetch 均暴露 |
-| **读路径性能** | 生命周期 sweep 移出热路径；BEIR p95 ~77ms、LOCOMO ~57ms、PerLTQA ~33ms；生产 venv startup 中位数 ~1.9s（目标 <2.5s；<1.5s 低于固定进程启动底噪） |
+| **检索 trace → 反思（v1.3.2+）** | `get_recent_episodic` 批量挂载持久化的 `<session>:trace` 行；反思 prompt/meta 消费 trace（`trace_used`、`retrieval_traces`）用于归因 |
+| **读路径性能** | 生命周期 sweep 移出热路径；BEIR p95 ~77ms、LOCOMO ~57ms、PerLTQA ~33ms；生产 venv startup 中位数 ~1.9s（目标 <2.5s；<1.5s 低于固定进程启动底噪）。长文分块写入吞吐衰减已修复：11× → **1.38×**（80 篇约 10 块/篇） |
 | **运维** | `/ready`、`/metrics`、request-id；`echomind reindex --rechunk` 处理旧长文 |
 
-> **Known gap（v1.3.0）：** OverAnswer 产品 evidence 为 0.2778（SQuAD2 bench verifier 0.2121），高于已接受的 0.20 目标。这是显式 known gap，v1.3.1 跟踪，不是静默放宽阈值。FTS 目前覆盖 knowledge；experience/task 与 context 追加仍在 v1.3.x/v1.4 路线。
+> **Known gap（v1.3.2）：** Core9 冻结基线中的近重复抑制 / SQuAD2 弃答 / OverAnswer 仍需在独立评测仓复测。FTS5 现覆盖 knowledge + experience/task/research/notes/transcripts 五张辅助表，knowledge 仍是主要 DB 读路径。
 
 ### 用户理解
 | 功能 | 说明 |
@@ -89,7 +92,8 @@
 |------|------|
 | **跨框架兼容** | 独立于 LLM，适配 Hermes / OpenClaw / OpenCode / Claude Code |
 | **平台感知记忆隔离** | 同平台 ×1.0，跨平台 ×0.5；按用户/项目/会话/主题/领域隔离 |
-| **双传输 MCP 网关** | stdio + Streamable HTTP；7 个原生 Claude Code 工具 |
+| **双传输 MCP 网关** | stdio + Streamable HTTP；8 个原生 MCP 工具 |
+| **自动捕获 Hook（v1.3.2+）** | Claude Code / OpenCode Hook 将脱敏后的完整 transcript 增量写入 `session_transcripts`（按用户/客户端隔离），Claude 保留 `tool_use`/`tool_result` 摘要；配置 `hooks.capture_transcript` / `hooks.redact_secrets` |
 | **记忆 CRUD API** | DELETE 单条/全用户 + TTL 自动清理 |
 | **Hermes Agent 深度集成** | MemoryProvider 各版本兼容，每轮自动存取，零 LLM 决策 |
 
@@ -151,6 +155,8 @@ EchoMind 记忆系统专门针对*科研方向*的记忆进行了优化，对查
 
 | 版本 | 核心要点 |
 |:--------|:-----------|
+| v1.3.2 | *Phase 0（止血与度量补齐）：LLM 重试策略（永久 4xx 不重试、尊重 `Retry-After`、熔断）；检索 trace → 反思消费；反思 gate 诚实化（DB 作用域命中分、shadow 结论替代自比较）；全表 FTS5 + CJK trigram（experience/task/research/notes/transcripts）；近重复候选抑制 v0；写路径吞吐修复（O(1) 哈希去重、`save_knowledge_batch`、进化缓存增量更新；11× → 1.38×）；跨租户回归；Hook 敏感信息脱敏与完整 transcript 捕获（`core/privacy.py`）。测试 304 → 328。* |
+| v1.3.1 | *反射闸门修复（提前 return 丢弃反射）、RL 离线重放（`replay`/`compare_replays`）、`/metrics` RL 可观测性；文档补充 Core9 表与已接受 known gap。* |
 | v1.3.0 | *读路径、分块与证据：FTS5/BM25 DB 侧知识检索（作用域过滤 + legacy 回退）；parent/chunk 存储与旧数据去重；HTTP/MCP/Hermes 证据充分性/弃答信号；生命周期移出热路径（BEIR p95 ~77ms、生产 venv startup ~1.9s，目标 <2.5s）；/ready、/metrics、request-id、reindex --rechunk。Known gap：OverAnswer 0.2778（verifier 0.2121）vs 已接受 0.20。* |
 | v1.2.22 | *可配置镜像/加载/内容上限（20k/20k/4k）、控制标签注入加固、delete-user 确认、B1/B2 回归覆盖。* |
 | v1.2.21 | *Claude Code 与 OpenCode 自动记忆：fail-open Hook 端点（`/api/hooks/claude|opencode`）、Claude Code 插件（SessionStart 简报、逐提示召回、Stop/PreCompact/SessionEnd 幂等落库）、OpenCode V1/V2 双插件（注入召回 + session.idle 落库）、项目/用户来源映射、上下文块限长、集成文档。* |

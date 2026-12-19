@@ -97,6 +97,27 @@ class KnowledgeEvolutionAgent:
                 k: v for k, v in self.cache.items() if k[0] != user_id
             }
 
+    def note_content(self, user_id: str, domain: str, content: str):
+        """Incrementally add a new document's core grams to existing caches.
+
+        v1.3.2 (Phase 0): store() previously invalidated the whole per-user
+        cache on every write, forcing a full DB + memory rebuild on the very
+        next evolution detect. Adding new grams into any already-built cache
+        keeps known_core_terms O(new terms) instead of O(corpus) per write;
+        caches for other domains remain untouched.
+        """
+        if not content or not self.cache:
+            return
+        grams: set = set()
+        add_core_grams(grams, content)
+        if not grams:
+            return
+        for (uid, dom, _lim), bag in self.cache.items():
+            if uid != user_id:
+                continue
+            if dom in ("", "*") or dom == (domain or ""):
+                bag.update(grams)
+
     # ── relation classification ──
 
     def llm_classify_relation(self, source_text: str, target_text: str,
@@ -126,7 +147,8 @@ class KnowledgeEvolutionAgent:
 
     def detect(self, content: str, user_id: str, domain: str = "general",
                knowledge_id: str = "", origin_agent: str = "",
-               origin_session_id: str = "", origin_turn: int = 0):
+               origin_session_id: str = "", origin_turn: int = 0,
+               project: str = None, profile: str = None):
         """Scan existing knowledge via Jaccard, classify relations, write evolution records.
 
         origin_* fields are recorded on the evolution rows (provenance, migration v9)
@@ -135,8 +157,20 @@ class KnowledgeEvolutionAgent:
         if not self._persistence_enabled() or not content or len(content) < 20 or not knowledge_id:
             return
         try:
-            candidates = self.knowledge_agent.search(query=content, user_id=user_id,
-                                                     domain=domain, top_k=50)
+            # v1.3.2 (Phase 0): prefer DB FTS candidate retrieval (scoped,
+            # O(matches)) over scanning the in-memory store of the whole user.
+            candidates = None
+            if getattr(self.db, "_conn", None):
+                try:
+                    candidates = self.db.search_knowledge_fts(
+                        content[:200], user_id=user_id,
+                        project=project, profile=profile, limit=20)
+                except Exception:
+                    candidates = None
+            if not candidates:
+                candidates = self.knowledge_agent.search(
+                    query=content, user_id=user_id, domain=domain,
+                    top_k=20, project=project, profile=profile)
             best_sim, best_id, best_content = 0.0, None, ""
             knowledge_root = str(knowledge_id).split(":c", 1)[0]
             for c in candidates:

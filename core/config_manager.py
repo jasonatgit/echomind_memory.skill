@@ -134,10 +134,18 @@ FALLBACK_CONFIG = {
         "batch_size": [5, 12],
         "max_daily":  [5, 20],
         "min_records": 6,
-        # Recuris absorption #4: paired bootstrap gate (grayscale default off).
+        # Recuris absorption #4: paired bootstrap gate.
+        # v1.3.2 (Phase 0): gate is honest about what is observable. When
+        # enabled without real paired before/after samples it runs in
+        # "shadow" mode (records verdict, never fakes a comparison or drops
+        # the reflection); enforce requires gate_enforce=true AND a store
+        # providing real paired samples.
         "gate_enabled": False,
+        "gate_mode": "shadow",
+        "gate_enforce": False,
         "gate_reg_cap": 1,
         "gate_n_boot": 3000,
+        "min_confidence": 0.65,
     },
     "retrieval": {
         # NOTE: experience_min_success_rate_initial is a SWITCH, not a rate —
@@ -160,6 +168,14 @@ FALLBACK_CONFIG = {
         "state_scan_limit": 1000,
         # v1.3 perf: lifecycle sweep is throttled per user on the read path.
         "state_sweep_interval_s": 60,
+        # v1.3.2 (Phase 0): near-duplicate candidate suppression at retrieval.
+        "near_dup": {
+            "enabled": True,
+            "similarity_threshold": 0.90,
+        },
+        # v1.3.2 (Phase 0): extend DB-side FTS beyond knowledge_memory.
+        "fts_all_tables": True,
+        "fts_trigram_enabled": True,
     },
     "storage": {
         # v1.2.22: startup mirror limit and knowledge content cap. The legacy
@@ -193,6 +209,20 @@ FALLBACK_CONFIG = {
         "semantic_model": "",
         "semantic_temperature": 0,
         "semantic_max_tokens": 4,
+        # v1.3.2 (Phase 0): retry policy + circuit breaker.
+        "retry_attempts": 3,
+        "retry_base_sleep": 0.5,
+        "retry_max_sleep": 30.0,
+        "circuit_fail_threshold": 5,
+        "circuit_cooldown_s": 30.0,
+    },
+    "hooks": {
+        "max_context_chars": 8000,
+        "project": "",
+        # v1.3.2 (Phase 0): capture a redacted full-transcript delta.
+        "capture_transcript": True,
+        "redact_secrets": True,
+        "transcript_max_messages": 200,
     },
     "server": {
         "host": "127.0.0.1",
@@ -295,6 +325,13 @@ class ConfigManager:
             "storage.hot_context_limit": (int, lambda v: v > 0),
             "retrieval.state_sweep_interval_s": (int, lambda v: v >= 0),
             "retrieval.evidence_threshold": (float, lambda v: 0.0 <= v <= 1.0),
+            "llm.retry_attempts": (int, lambda v: v >= 1),
+            "llm.retry_base_sleep": (float, lambda v: v >= 0),
+            "llm.retry_max_sleep": (float, lambda v: v >= 0),
+            "llm.circuit_fail_threshold": (int, lambda v: v >= 1),
+            "llm.circuit_cooldown_s": (float, lambda v: v >= 0),
+            "reflection.min_confidence": (float, lambda v: 0.0 <= v <= 1.0),
+            "hooks.transcript_max_messages": (int, lambda v: v > 0),
         }
         self._invalid_keys = set()
         for section_key, (expected_type, validator) in schema.items():

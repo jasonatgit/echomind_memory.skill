@@ -7,6 +7,9 @@
 import os
 import threading
 import re
+import time
+import random
+import email.utils
 import logging
 from typing import List, Optional, Dict, Any
 
@@ -32,6 +35,14 @@ class LLMClient:
         self._semantic_model = config.get("semantic_model", "") or self._model
         self._semantic_temperature = config.get("semantic_temperature", 0)
         self._semantic_max_tokens = config.get("semantic_max_tokens", 4)
+        # v1.3.2 (Phase 0): retry policy + circuit breaker.
+        self._retry_attempts = max(1, int(config.get("retry_attempts", 3) or 3))
+        self._retry_base_sleep = max(0.0, float(config.get("retry_base_sleep", 0.5) or 0.0))
+        self._retry_max_sleep = max(0.0, float(config.get("retry_max_sleep", 30.0) or 30.0))
+        self._circuit_fail_threshold = max(1, int(config.get("circuit_fail_threshold", 5) or 5))
+        self._circuit_cooldown_s = max(0.0, float(config.get("circuit_cooldown_s", 30.0) or 30.0))
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
 
         self._available = self._provider != "none"
         if self._available:
@@ -81,6 +92,48 @@ class LLMClient:
         return key
 
     @staticmethod
+    def _parse_retry_after(value: Optional[str]) -> Optional[float]:
+        """Parse an HTTP Retry-After header into seconds (int, float, or HTTP-date).
+
+        Returns None when absent/unparseable. Negative values clamp to 0.
+        """
+        if not value:
+            return None
+        raw = str(value).strip()
+        if not raw:
+            return None
+        try:
+            secs = float(raw)
+            return max(0.0, secs)
+        except (TypeError, ValueError):
+            pass
+        try:
+            dt = email.utils.parsedate_to_datetime(raw)
+            if dt is None:
+                return None
+            import datetime as _dt
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=_dt.timezone.utc)
+            now = _dt.datetime.now(_dt.timezone.utc)
+            return max(0.0, (dt - now).total_seconds())
+        except Exception:
+            return None
+
+    def _record_transient_failure(self):
+        self._consecutive_failures += 1
+        if self._consecutive_failures >= self._circuit_fail_threshold:
+            self._circuit_open_until = time.monotonic() + self._circuit_cooldown_s
+            logger.warning(
+                "LLM circuit opened after %d consecutive failures (cooldown %.1fs)",
+                self._consecutive_failures, self._circuit_cooldown_s,
+            )
+
+    def reset_runtime_state(self):
+        """Clear circuit-breaker state (tests / config reload)."""
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    @staticmethod
     def _parse_score(text: str) -> float:
         """Extract a 0-10 score from LLM response. Returns 0.0 on parse failure.
 
@@ -117,10 +170,15 @@ class LLMClient:
                            self._endpoint)
             return ""
         import requests
-        import time
         headers = {"Content-Type": "application/json"}
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
+
+        # v1.3.2 (Phase 0): circuit breaker — fail fast while open.
+        if time.monotonic() < self._circuit_open_until:
+            logger.warning("LLM circuit open; failing fast (%.1fs remaining)",
+                           self._circuit_open_until - time.monotonic())
+            return ""
 
         body = {
             "model": overrides.get("model", self._model),
@@ -128,9 +186,10 @@ class LLMClient:
             "temperature": overrides.get("temperature", self._temperature),
             "max_tokens": overrides.get("max_tokens", self._max_tokens),
         }
-        # Retry: exponential backoff 0.5s, 1s (3 attempts)
+
+        permanent_4xx = {400, 401, 403, 404, 405, 409, 422}
         last_exc = None
-        for attempt in range(3):
+        for attempt in range(self._retry_attempts):
             try:
                 resp = requests.post(
                     f"{self._endpoint}/chat/completions",
@@ -138,8 +197,33 @@ class LLMClient:
                     headers=headers,
                     timeout=overrides.get("timeout", self._timeout),
                 )
+                status = getattr(resp, "status_code", 200)
+                # Permanent 4xx: retrying cannot help — stop immediately.
+                if status in permanent_4xx:
+                    logger.warning("LLM permanent HTTP %s; no retry", status)
+                    self._record_transient_failure()
+                    return ""
+                if status == 429 or 500 <= status <= 599:
+                    wait = self._parse_retry_after(
+                        (getattr(resp, "headers", {}) or {}).get("Retry-After"))
+                    if wait is None:
+                        wait = min(self._retry_max_sleep,
+                                   self._retry_base_sleep * (2 ** attempt))
+                    wait = min(wait, self._retry_max_sleep)
+                    self._record_transient_failure()
+                    last_exc = f"HTTP {status}"
+                    if attempt < self._retry_attempts - 1:
+                        jitter = random.uniform(0, min(0.25, wait * 0.1))
+                        time.sleep(wait + jitter)
+                        logger.debug("LLM retry %d after HTTP %s (sleep %.2fs)",
+                                     attempt + 1, status, wait + jitter)
+                        continue
+                    logger.warning("LLM chat failed after %d attempts: HTTP %s",
+                                   attempt + 1, status)
+                    return ""
                 resp.raise_for_status()
                 data = resp.json()
+                self._consecutive_failures = 0
                 try:
                     content = data["choices"][0]["message"]["content"]
                     if content is None or content.strip() == "":
@@ -150,14 +234,32 @@ class LLMClient:
                 except (KeyError, IndexError, TypeError):
                     logger.warning("LLM returned unexpected response format: %s", str(data)[:200])
                     return ""
-            except Exception as e:
-                last_exc = e
-                if attempt < 2:
-                    time.sleep(0.5 * (2 ** attempt))
-                    logger.debug("LLM retry %d after: %s", attempt + 1, e)
-                else:
-                    logger.warning("LLM chat failed after 3 attempts: %s", last_exc)
+            except requests.HTTPError as e:
+                status = getattr(getattr(e, "response", None), "status_code", 0)
+                if status in permanent_4xx:
+                    logger.warning("LLM permanent HTTP %s; no retry", status)
                     return ""
+                last_exc = e
+                self._record_transient_failure()
+                if attempt < self._retry_attempts - 1:
+                    wait = min(self._retry_max_sleep,
+                               self._retry_base_sleep * (2 ** attempt))
+                    time.sleep(wait + random.uniform(0, min(0.25, wait * 0.1)))
+            except (requests.Timeout, requests.ConnectionError) as e:
+                last_exc = e
+                self._record_transient_failure()
+                if attempt < self._retry_attempts - 1:
+                    wait = min(self._retry_max_sleep,
+                               self._retry_base_sleep * (2 ** attempt))
+                    time.sleep(wait + random.uniform(0, min(0.25, wait * 0.1)))
+                    logger.debug("LLM retry %d after: %s", attempt + 1, e)
+            except Exception as e:
+                # Non-network errors (JSON decode, etc.) are not retryable.
+                logger.warning("LLM chat unexpected error: %s", e)
+                return ""
+        logger.warning("LLM chat failed after %d attempts: %s",
+                       self._retry_attempts, last_exc)
+        return ""
 
     def score(self, query: str, memory_text: str, lang: str = "en") -> float:
         """Semantic relevance score 0.0–1.0 between query and a memory item.

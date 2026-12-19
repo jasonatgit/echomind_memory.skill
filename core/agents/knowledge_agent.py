@@ -239,19 +239,25 @@ class KnowledgeMemoryAgent:
                     "last_updated", existing_entry.metadata.get("last_updated", "")
                 )
                 return existing_id
-        for existing_id, existing_entry in self.store.items():
-            e_project, e_profile = self._entry_scope(existing_entry)
-            if (existing_entry.content == content
-                    and self._entry_uid(existing_entry) == uid
-                    and e_project == project and e_profile == profile):
-                existing_entry.metadata["access_count"] = (
-                    existing_entry.metadata.get("access_count", 0) + 1
-                )
-                existing_entry.metadata["last_updated"] = metadata.get(
-                    "last_updated", existing_entry.metadata.get("last_updated", "")
-                )
-                self._content_index[content_hash] = existing_id
-                return existing_id
+        # v1.3.2 (Phase 0): the tenant-scoped content hash already includes
+        # user_id + project + profile + content. The legacy full-store scan
+        # below was O(N) per write (O(N^2) for chunked ingestion); keep a
+        # guarded fallback only when the hash index has no entry at all so
+        # externally-injected store entries (tests/legacy) still dedup.
+        if not self._content_index and self.store:
+            for existing_id, existing_entry in list(self.store.items()):
+                e_project, e_profile = self._entry_scope(existing_entry)
+                if (existing_entry.content == content
+                        and self._entry_uid(existing_entry) == uid
+                        and e_project == project and e_profile == profile):
+                    existing_entry.metadata["access_count"] = (
+                        existing_entry.metadata.get("access_count", 0) + 1
+                    )
+                    existing_entry.metadata["last_updated"] = metadata.get(
+                        "last_updated", existing_entry.metadata.get("last_updated", "")
+                    )
+                    self._content_index[content_hash] = existing_id
+                    return existing_id
         entry = KnowledgeEntry(
             content=content, metadata=metadata,
             user_id=metadata.get("user_id", "default"))

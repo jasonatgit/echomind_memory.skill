@@ -649,8 +649,16 @@ class TestKnowledgeFtsUpdateTrigger:
     """
 
     #: The row update plus the trigger's delete+insert and shadow-table writes.
-    REINDEXED = 9
+    # v1.3.2 (Phase 0): knowledge now also has a trigram shadow index, so a
+    # content/scope update fires BOTH triggers (9 + 8 = 17 changes); builds
+    # without trigram support still observe the single-index delta of 9.
+    REINDEXED = 17
+    REINDEXED_SINGLE = 9
     NO_TRIGGER = 1
+
+    @classmethod
+    def _expected_reindex_delta(cls, store) -> int:
+        return cls.REINDEXED if getattr(store, "_fts_trigram_available", False) else cls.REINDEXED_SINGLE
 
     @staticmethod
     def _changes_for(store, sql):
@@ -695,7 +703,7 @@ class TestKnowledgeFtsUpdateTrigger:
         delta = self._changes_for(
             sqlite_store,
             "UPDATE knowledge_memory SET content='delta epsilon' WHERE id='k:1'")
-        assert delta == self.REINDEXED
+        assert delta == self._expected_reindex_delta(sqlite_store)
         assert sqlite_store.search_knowledge_fts("alpha") == []
         assert len(sqlite_store.search_knowledge_fts("delta")) == 1
 
@@ -707,6 +715,6 @@ class TestKnowledgeFtsUpdateTrigger:
         delta = self._changes_for(
             sqlite_store,
             "UPDATE knowledge_memory SET user_id='u2' WHERE id='k:1'")
-        assert delta == self.REINDEXED
+        assert delta == self._expected_reindex_delta(sqlite_store)
         assert sqlite_store.search_knowledge_fts("alpha", user_id="u1") == []
         assert len(sqlite_store.search_knowledge_fts("alpha", user_id="u2")) == 1

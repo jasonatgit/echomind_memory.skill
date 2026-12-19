@@ -60,8 +60,14 @@ reflection:
   # quality. "Not significant" abstains (keeps the current knowledge); only
   # a significant regression rejects.
   gate_enabled: false
+  # v1.3.2 (Phase 0): gate_mode = off | shadow | enforce. When gate_enabled
+  # is true without gate_enforce and real paired samples, the gate records a
+  # shadow verdict and never fakes a comparison or discards the reflection.
+  gate_mode: shadow
+  gate_enforce: false
   gate_reg_cap: 1
   gate_n_boot: 3000
+  min_confidence: 0.65
 
 retrieval:
   # v1.2.22: per-agent in-memory mirror cap (legacy 5,000). Raise for larger
@@ -86,6 +92,13 @@ retrieval:
   # recency_multiplier: 0.5
   state_scan_limit: 1000
   state_sweep_interval_s: 60
+  # v1.3.2 (Phase 0): near-duplicate candidate suppression at retrieval.
+  near_dup:
+    enabled: true
+    similarity_threshold: 0.90
+  # v1.3.2 (Phase 0): extend DB-side FTS beyond knowledge_memory.
+  fts_all_tables: true
+  fts_trigram_enabled: true
   # LLM semantic domain fallback on the retrieve path (v1.2.15): default OFF.
   # When off, domain detection uses keyword matching only and falls back to the
   # configured default domain — a sync LLM call here previously blocked a
@@ -110,6 +123,10 @@ hooks:
   max_context_chars: 8000
   # Fixed project scope for hook writes. Empty = derive from cwd basename.
   project: ""
+  # v1.3.2 (Phase 0): capture a redacted full-transcript delta.
+  capture_transcript: true
+  redact_secrets: true
+  transcript_max_messages: 200
 
 llm:
   # Provider mode: openai_compatible | ollama | none
@@ -137,6 +154,12 @@ llm:
   semantic_model: ""              # empty = reuse model
   semantic_temperature: 0
   semantic_max_tokens: 4          # only needs integer 0-10
+  # v1.3.2 (Phase 0): retry policy + circuit breaker.
+  retry_attempts: 3
+  retry_base_sleep: 0.5
+  retry_max_sleep: 30.0
+  circuit_fail_threshold: 5
+  circuit_cooldown_s: 30.0
 
 server:
   host: "127.0.0.1"

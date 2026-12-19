@@ -68,13 +68,16 @@
 ### Read Path, Chunking & Evidence (v1.3.0+)
 | Capability | Description |
 |------|------|
-| **FTS5/BM25 Retrieval** | Knowledge is queried from SQLite FTS5 with user/project/profile scoping, tag pushdown and parent dedupe; `retrieval.engine=legacy` is a rollback switch and CJK falls back to DB n-gram LIKE |
+| **FTS5/BM25 Retrieval** | Knowledge is queried from SQLite FTS5 with user/project/profile scoping, tag pushdown and parent dedupe; `retrieval.engine=legacy` is a rollback switch. CJK queries use FTS5 `trigram` (short <3-char queries fall back to DB n-gram LIKE) |
+| **Full-table FTS5 (v1.3.2+)** | Beyond knowledge, DB-side FTS5 covers `experience` / `task` / `research` / `notes` / `transcripts` (`*_fts` + `*_fts_trigram`, idempotently built at startup; `retrieval.fts_all_tables=false` falls back to legacy/LIKE) |
 | **Chunking** | Long knowledge is chunked before storage (code-block safe) with `parent_id/chunk_index/chunk_total`; legacy rows are de-duplicated by historical 2k/4k prefixes |
+| **Near-duplicate Suppression (v1.3.2+)** | Candidate-level SimHash + Jaccard clustering within the same tenant/project/profile scope collapses paraphrased near-duplicates before scoring; representative prefers chunk-0 / higher query coverage / higher trust, dropped ids recorded in `near_dup_ids`; toggle via `retrieval.near_dup.enabled` |
 | **Evidence Signal** | `retrieve` returns `evidence` (`sufficiency`, `coverage`, `abstain_recommended`, `reason`, `support_ids`); exposed over HTTP, MCP, Hermes and the Hermes prefetch path |
-| **Read-path Performance** | Lifecycle sweep leaves the hot path; BEIR p95 ~77ms, LOCOMO ~57ms, PerLTQA ~33ms; production-venv startup median ~1.9s (target <2.5s; <1.5s was below the fixed process-start floor) |
+| **Retrieval Trace → Reflection (v1.3.2+)** | `get_recent_episodic` attaches persisted `<session>:trace` rows; reflection prompt/meta consume traces (`trace_used`, `retrieval_traces`) for attribution |
+| **Read-path Performance** | Lifecycle sweep leaves the hot path; BEIR p95 ~77ms, LOCOMO ~57ms, PerLTQA ~33ms; production-venv startup median ~1.9s (target <2.5s; <1.5s was below the fixed process-start floor). Long-document chunked ingest decay fixed: 11× → **1.38×** (80 docs ~10 chunks) |
 | **Operations** | `/ready`, `/metrics`, request-id; `echomind reindex --rechunk` for legacy long rows |
 
-> **Known gap (v1.3.0):** OverAnswer is 0.2778 with the product evidence signal (SQuAD2 bench verifier 0.2121) versus the accepted 0.20 target. This is an explicit known gap tracked for v1.3.1, not a waived threshold. FTS currently covers knowledge; experience/task and context-append work remain on the v1.3.x/v1.4 roadmap.
+> **Known gap (v1.3.2):** Core9 freeze numbers for near-dup suppression / SQuAD2 abstention / OverAnswer still need re-measurement in the separate evaluation repo. FTS5 now covers all five supporting tables (knowledge + experience/task/research/notes/transcripts), with knowledge still the primary DB read path.
 
 ### User Understanding
 | Capability | Description |
@@ -88,7 +91,8 @@
 |------|------|
 | **Cross-Framework Compatibility** | LLM-independent, adapters for Hermes / OpenClaw / OpenCode / Claude Code |
 | **Platform-Aware Memory Isolation** | Same-platform ×1.0, cross-platform ×0.5; isolation by user/project/session/topic/domain |
-| **Dual-Transport MCP Gateway** | stdio + Streamable HTTP; 7 native Claude Code tools |
+| **Dual-Transport MCP Gateway** | stdio + Streamable HTTP; 8 native MCP tools |
+| **Auto-Capture Hooks (v1.3.2+)** | Claude Code / OpenCode hooks persist a redacted full-transcript delta into `session_transcripts` (tenant/client-scoped) and Claude keeps `tool_use`/`tool_result` summaries; config `hooks.capture_transcript` / `hooks.redact_secrets` |
 | **Memory CRUD API** | DELETE individual / full user + TTL-based automatic cleanup |
 | **Hermes Agent Deep Integration** | Compatible across MemoryProvider versions, auto-save and auto-retrieve every turn, zero LLM decisions |
 
@@ -150,6 +154,8 @@ When a query involves the following *domain keywords* or related *semantics*, th
 
 | Version | Highlights |
 |:--------|:-----------|
+| v1.3.2 | *Phase 0 (stop-the-bleeding & measurement): LLM retry policy (no retry on permanent 4xx, honor `Retry-After`, circuit breaker); retrieval trace → reflection consumption; honest reflection gate (DB-scoped hit scores, shadow verdict instead of self-comparison); full-table FTS5 + CJK trigram for experience/task/research/notes/transcripts; near-duplicate candidate suppression v0; write-path throughput fixes (O(1) hash dedup, `save_knowledge_batch`, incremental evolution cache; 11× → 1.38× decay); cross-tenant regressions; hook secret redaction + redacted full-transcript capture (`core/privacy.py`). Tests 304 → 328.* |
+| v1.3.1 | *Reflection gate fix (late-return discarded reflections), RL offline replay (`replay`/`compare_replays`), RL observability in `/metrics`; docs updated with Core9 table and accepted known gaps.* |
 | v1.3.0 | *Read path, chunking and evidence: FTS5/BM25 DB-side knowledge retrieval with scoped filters and legacy fallback; parent/chunk storage with legacy de-duplication; evidence sufficiency/abstain signal over HTTP/MCP/Hermes; lifecycle off the hot path (BEIR p95 ~77ms, startup ~1.9s production venv, target <2.5s); /ready, /metrics, request-id, reindex --rechunk. Known gap: OverAnswer 0.2778 (verifier 0.2121) vs accepted 0.20 target.* |
 | v1.2.22 | *Configurable mirror/load/content limits (20k/20k/4k), control-tag injection hardening, delete-user confirmation, B1/B2 regression coverage.* |
 | v1.2.21 | *Automatic memory for Claude Code and OpenCode: fail-open hook endpoints (`/api/hooks/claude|opencode`), Claude Code plugin (SessionStart briefing, per-prompt recall, idempotent Stop/PreCompact/SessionEnd store), OpenCode dual V1/V2 plugin (recall injection + session.idle store), provenance-aware project/user mapping, bounded context blocks, and integration docs.* |

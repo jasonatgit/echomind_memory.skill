@@ -389,7 +389,8 @@ class SqliteStore:
         r"^[A-Za-z_][A-Za-z0-9_]*(?:\s*=\s*-?[A-Za-z0-9_.\-]+)?$")
 
     def __init__(self, db_path: str = None, pragmas: List[str] = None,
-                 load_limit: int = None):
+                 load_limit: int = None, fts_all_tables: bool = None,
+                 fts_trigram_enabled: bool = None):
         self.db_path = db_path or str(DB_PATH)
         self._load_limit = int(load_limit or _LOAD_LIMIT)
         Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
@@ -407,6 +408,11 @@ class SqliteStore:
         self._pragmas = [p for p in (pragmas or []) if isinstance(p, str)]
         self._fts_enabled = False
         self._wal_enabled = True
+        # v1.3.2 (Phase 0): full-table FTS + CJK trigram, default on.
+        self._fts_all_tables = True if fts_all_tables is None else bool(fts_all_tables)
+        self._fts_trigram_enabled = True if fts_trigram_enabled is None else bool(fts_trigram_enabled)
+        self._fts_trigram_available = False
+        self._aux_fts_enabled: Dict[str, bool] = {}
 
     @property
     def _batch_active(self) -> bool:
@@ -494,6 +500,132 @@ class SqliteStore:
         # deadlock — it manages its own transaction with BEGIN IMMEDIATE.
         self._run_schema_migrations()
         self._ensure_knowledge_fts()
+        if self._fts_all_tables:
+            self._ensure_aux_fts()
+
+    def _probe_fts_trigram(self) -> bool:
+        """Probe whether this SQLite build supports FTS5 trigram tokenizer."""
+        try:
+            self._conn.execute(
+                "CREATE VIRTUAL TABLE IF NOT EXISTS temp._echomind_trigram_probe "
+                "USING fts5(x, tokenize='trigram')")
+            self._conn.execute("DROP TABLE IF EXISTS temp._echomind_trigram_probe")
+            return True
+        except sqlite3.DatabaseError:
+            return False
+
+    @staticmethod
+    def _aux_fts_specs() -> Dict[str, Dict[str, Any]]:
+        """v1.3.2 (Phase 0): auxiliary FTS5 specs over existing memory tables."""
+        return {
+            "experience_fts": {
+                "table": "experience_memory",
+                "cols": ["summary", "task_type", "steps_sequence"],
+                "unindexed": ["id", "user_id", "project", "profile", "tags"],
+            },
+            "task_fts": {
+                "table": "task_memory",
+                "cols": ["title", "steps", "session_title"],
+                "unindexed": ["id", "user_id", "project", "profile", "tags"],
+            },
+            "research_fts": {
+                "table": "research_papers",
+                "cols": ["title", "abstract", "keywords", "key_points"],
+                "unindexed": ["id", "user_id", "project", "profile"],
+            },
+            "notes_fts": {
+                "table": "research_notes",
+                "cols": ["topic", "content"],
+                "unindexed": ["id", "user_id", "project", "profile", "tags"],
+            },
+            "transcripts_fts": {
+                "table": "session_transcripts",
+                "cols": ["messages", "compressed_summary", "key_decisions"],
+                "unindexed": ["session_id", "user_id", "project", "profile"],
+            },
+        }
+
+    def _ensure_aux_fts(self):
+        """Create auxiliary FTS5 indexes/triggers for non-knowledge tables."""
+        if not self._conn:
+            return
+        self._fts_trigram_available = bool(
+            self._fts_trigram_enabled and self._probe_fts_trigram())
+        for fts_name, spec in self._aux_fts_specs().items():
+            try:
+                with self._lock:
+                    self._conn.execute("BEGIN IMMEDIATE TRANSACTION")
+                    try:
+                        self._build_table_fts(
+                            fts_name, spec["table"], spec["cols"],
+                            spec["unindexed"], tokenizer="unicode61 remove_diacritics 2")
+                        if self._fts_trigram_available:
+                            self._build_table_fts(
+                                f"{fts_name}_trigram", spec["table"],
+                                spec["cols"], spec["unindexed"], tokenizer="trigram")
+                    except Exception:
+                        self._conn.rollback()
+                        raise
+                    self._conn.commit()
+                self._aux_fts_enabled[fts_name] = True
+            except sqlite3.DatabaseError as e:
+                self._aux_fts_enabled[fts_name] = False
+                logger.warning("Aux FTS %s unavailable: %s", fts_name, e)
+
+    def _build_table_fts(self, fts_name: str, table: str, cols: List[str],
+                         unindexed: List[str], tokenizer: str):
+        """Create/repair one external-content FTS5 index + triggers."""
+        if not self._conn:
+            return
+        all_cols = list(cols) + list(unindexed)
+        fts_row = self._conn.execute(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name=?",
+            (fts_name,)).fetchone()
+        fts_sql = (fts_row[0] if fts_row else "") or ""
+        normalized_sql = fts_sql.replace(" ", "").replace('"', "'")
+        force_rebuild = bool(
+            fts_row and f"content='{table}'" not in normalized_sql)
+        if force_rebuild:
+            self._conn.execute(f"DROP TABLE {fts_name}")
+        decl = ", ".join(
+            [*cols] + [f"{c} UNINDEXED" for c in unindexed])
+        self._conn.execute(
+            f"CREATE VIRTUAL TABLE IF NOT EXISTS {fts_name} USING fts5("
+            f"{decl}, content='{table}', content_rowid='rowid', "
+            f"tokenize='{tokenizer}')")
+        for trig in (f"{fts_name}_ai", f"{fts_name}_ad", f"{fts_name}_au"):
+            self._conn.execute(f"DROP TRIGGER IF EXISTS {trig}")
+        col_list = ", ".join(all_cols)
+        new_vals = ", ".join(f"new.{c}" for c in all_cols)
+        old_vals = ", ".join(f"old.{c}" for c in all_cols)
+        self._conn.execute(
+            f"CREATE TRIGGER {fts_name}_ai AFTER INSERT ON {table} BEGIN "
+            f"INSERT INTO {fts_name}(rowid, {col_list}) VALUES (new.rowid, {new_vals}); END")
+        self._conn.execute(
+            f"CREATE TRIGGER {fts_name}_ad AFTER DELETE ON {table} BEGIN "
+            f"INSERT INTO {fts_name}({fts_name}, rowid, {col_list}) "
+            f"VALUES ('delete', old.rowid, {old_vals}); END")
+        when_clause = " OR ".join(f"old.{c} IS NOT new.{c}" for c in all_cols)
+        update_of = ", ".join(all_cols)
+        self._conn.execute(
+            f"CREATE TRIGGER {fts_name}_au AFTER UPDATE OF {update_of} ON {table} "
+            f"WHEN {when_clause} BEGIN "
+            f"INSERT INTO {fts_name}({fts_name}, rowid, {col_list}) "
+            f"VALUES ('delete', old.rowid, {old_vals}); "
+            f"INSERT INTO {fts_name}(rowid, {col_list}) VALUES (new.rowid, {new_vals}); END")
+        fts_n = self._conn.execute(
+            f"SELECT count(*) FROM {fts_name}_docsize").fetchone()[0]
+        tbl_n = self._conn.execute(
+            f"SELECT count(*) FROM {table}").fetchone()[0]
+        needs_rebuild = force_rebuild or fts_n != tbl_n
+        if not needs_rebuild and tbl_n:
+            missing = self._conn.execute(
+                f"SELECT 1 FROM {table} t LEFT JOIN {fts_name}_docsize d "
+                f"ON d.id = t.rowid WHERE d.id IS NULL LIMIT 1").fetchone()
+            needs_rebuild = missing is not None
+        if needs_rebuild:
+            self._conn.execute(
+                f"INSERT INTO {fts_name}({fts_name}) VALUES('rebuild')")
 
     def _ensure_knowledge_fts(self):
         """Create the FTS5 index/triggers if SQLite supports FTS5.
@@ -513,6 +645,16 @@ class SqliteStore:
                 self._conn.execute("BEGIN IMMEDIATE TRANSACTION")
                 try:
                     self._build_knowledge_fts()
+                    if self._fts_trigram_enabled:
+                        self._fts_trigram_available = self._probe_fts_trigram()
+                        if self._fts_trigram_available:
+                            self._build_table_fts(
+                                "knowledge_fts_trigram", "knowledge_memory",
+                                ["content"],
+                                ["id", "user_id", "project", "profile", "tags"],
+                                tokenizer="trigram")
+                    else:
+                        self._fts_trigram_available = False
                 except Exception:
                     self._conn.rollback()
                     raise
@@ -1260,13 +1402,23 @@ class SqliteStore:
         """
         if not self._fts_enabled:
             return []
-        tokens = _fts_query_terms(query)
-        if not tokens:
-            return []
-        match = " OR ".join(f'"{t}"' for t in tokens)
-        sql = ("SELECT k.*, bm25(knowledge_fts) AS rank "
-               "FROM knowledge_fts f JOIN knowledge_memory k ON k.rowid = f.rowid "
-               "WHERE knowledge_fts MATCH ?")
+        is_cjk = self._has_cjk(query)
+        if is_cjk:
+            if not self._fts_trigram_available:
+                return []
+            match = self._trigram_match(query)
+            if not match:
+                return []
+            active_fts = "knowledge_fts_trigram"
+        else:
+            tokens = _fts_query_terms(query)
+            if not tokens:
+                return []
+            match = " OR ".join(f'"{t}"' for t in tokens)
+            active_fts = "knowledge_fts"
+        sql = (f"SELECT k.*, bm25({active_fts}) AS rank "
+               f"FROM {active_fts} f JOIN knowledge_memory k ON k.rowid = f.rowid "
+               f"WHERE {active_fts} MATCH ?")
         params: list = [match]
         scope, scope_params = _knowledge_scope_where(
             user_id, project, profile, prefix="f")
@@ -1411,6 +1563,276 @@ class SqliteStore:
 
         ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
         return [item[2] for item in ranked[:limit]]
+
+    # ── v1.3.2 (Phase 0): auxiliary FTS helpers & searches ────────────
+
+    @staticmethod
+    def _has_cjk(text: str) -> bool:
+        return bool(re.search(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]",
+                              str(text or "")))
+
+    @staticmethod
+    def _trigram_match(query: str) -> str:
+        """Build an FTS5 trigram MATCH expression from CJK/ASCII units.
+
+        Trigram indexing only indexes 3-character sequences, so each CJK run
+        is expanded into overlapping 3-grams and joined with OR; ASCII tokens
+        of length >= 3 are quoted directly. Short queries with no 3-gram
+        return "" so the caller falls back to lexical LIKE.
+        """
+        raw = str(query or "").strip().lower()
+        if not raw:
+            return ""
+        terms: List[str] = []
+        def add(t: str):
+            if len(t) >= 3 and t not in terms:
+                terms.append(t)
+        for run in re.findall(r"[\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+", raw):
+            for i in range(len(run) - 2):
+                add(run[i:i + 3])
+                if len(terms) >= 16:
+                    break
+            if len(terms) >= 16:
+                break
+        if len(terms) < 16:
+            for tok in re.findall(r"[a-z0-9_]+", raw):
+                add(tok)
+                if len(terms) >= 24:
+                    break
+        if not terms:
+            return ""
+        return " OR ".join('"' + t.replace('"', '""') + '"' for t in terms)
+
+    def _search_fts_rows(self, fts_name: str, table: str, query: str,
+                         *, user_id: str = None, project: str = None,
+                         profile: str = None, tags: List[str] = None,
+                         tags_match_all: bool = False,
+                         tags_col: str = None, limit: int = 5,
+                         exact_user: bool = False) -> List[Dict]:
+        """Generic scoped FTS5 query over an auxiliary table.
+
+        Returns raw row dicts ordered by BM25 (with ``rank`` and ``_fts``
+        keys) or [] when the index/query is unusable. CJK queries prefer the
+        trigram shadow index; short CJK queries (<3 chars) return [] so the
+        caller falls back to lexical LIKE.
+        """
+        if not self._fts_enabled or not self._aux_fts_enabled.get(fts_name, False):
+            return []
+        is_cjk = self._has_cjk(query)
+        if is_cjk:
+            if not self._fts_trigram_available:
+                return []
+            match = self._trigram_match(query)
+            active_fts = f"{fts_name}_trigram"
+        else:
+            tokens = _fts_query_terms(query)
+            if not tokens:
+                return []
+            match = " OR ".join(f'"{t}"' for t in tokens)
+            active_fts = fts_name
+        if not match:
+            return []
+        exists = self._conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (active_fts,)).fetchone()
+        if not exists:
+            return []
+        sql = (f"SELECT t.*, bm25({active_fts}) AS rank "
+               f"FROM {active_fts} f JOIN {table} t ON t.rowid = f.rowid "
+               f"WHERE {active_fts} MATCH ?")
+        params: list = [match]
+        if exact_user and user_id is not None:
+            sql += " AND t.user_id = ?"
+            params.append(user_id)
+            scope, scope_params = _knowledge_scope_where(
+                None, project, profile, prefix="t")
+            for clause in scope:
+                sql += " AND " + clause
+            params.extend(scope_params)
+        else:
+            scope, scope_params = _knowledge_scope_where(
+                user_id, project, profile, prefix="t")
+            for clause in scope:
+                sql += " AND " + clause
+            params.extend(scope_params)
+        if tags:
+            tag_col_name = tags_col or "tags"
+            tag_clause, tag_params = _tag_filter_sql(
+                tags, tags_match_all, column=f"t.{tag_col_name}")
+            if tag_clause:
+                sql += " AND " + tag_clause
+                params.extend(tag_params)
+        sql += " ORDER BY rank LIMIT ?"
+        params.append(max(int(limit) * 4, 20))
+        try:
+            with self._lock:
+                rows = self._conn.execute(sql, tuple(params)).fetchall()
+        except sqlite3.DatabaseError as e:
+            logger.warning("Aux FTS %s query failed: %s", fts_name, e)
+            return []
+        out = []
+        for r in rows:
+            row = dict(r)
+            row["_fts_rank"] = row.pop("rank", 0.0)
+            out.append(row)
+            if len(out) >= limit:
+                break
+        return out
+
+    @_require_conn
+    def search_experience_fts(self, query: str, user_id: str = None,
+                              project: str = None, profile: str = None,
+                              tags: List[str] = None,
+                              tags_match_all: bool = False,
+                              limit: int = 5) -> List[Dict]:
+        """DB-side experience candidates via FTS5 (legacy-shaped dicts)."""
+        rows = self._search_fts_rows(
+            "experience_fts", "experience_memory", query,
+            user_id=user_id, project=project, profile=profile,
+            tags=tags, tags_match_all=tags_match_all, limit=limit)
+        out = []
+        for r in rows:
+            raw_tags = _safe_json_loads(r.get("tags"), [])
+            if not isinstance(raw_tags, list):
+                raw_tags = []
+            meta_raw = _safe_json_loads(r.get("metadata"), {})
+            if not isinstance(meta_raw, dict):
+                meta_raw = {}
+            steps = _safe_json_loads(r.get("steps_sequence"), [])
+            if not isinstance(steps, list):
+                steps = []
+            success = bool(r.get("success"))
+            freq = int(r.get("frequency") or 0)
+            task_type = r.get("task_type") or ""
+            meta = {
+                "domain": task_type,
+                "trust_score": 0.5 if not success else min(0.95, 0.7 + 0.05 * freq),
+                "tags": raw_tags,
+                "task_status": "completed" if success else "failed",
+                "origin_platform": r.get("origin_platform") or meta_raw.get("origin_platform", ""),
+                "origin_client": r.get("origin_client") or meta_raw.get("origin_client", ""),
+                "envelope": meta_raw.get("envelope"),
+            }
+            out.append({
+                "id": r.get("id", ""),
+                "user_id": r.get("user_id", ""),
+                "task_type": task_type,
+                "success": success,
+                "steps": steps,
+                "summary": r.get("summary") or "",
+                "frequency": freq,
+                "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
+                "domain": task_type,
+                "metadata": meta,
+                "project": r.get("project", "default"),
+                "profile": r.get("profile", "default"),
+                "session_id": r.get("session_id", ""),
+                "tags": raw_tags,
+                "created_at": r.get("created_at", ""),
+                "last_access_at": r.get("last_access_at", ""),
+            })
+        return out
+
+    @_require_conn
+    def search_task_fts(self, query: str, user_id: str = None,
+                        project: str = None, profile: str = None,
+                        tags: List[str] = None,
+                        tags_match_all: bool = False,
+                        limit: int = 5) -> List[Dict]:
+        """DB-side task candidates via FTS5 (task_history-shaped dicts)."""
+        rows = self._search_fts_rows(
+            "task_fts", "task_memory", query,
+            user_id=user_id, project=project, profile=profile,
+            tags=tags, tags_match_all=tags_match_all, limit=limit)
+        out = []
+        for r in rows:
+            meta_raw = _safe_json_loads(r.get("metadata"), {})
+            if not isinstance(meta_raw, dict):
+                meta_raw = {}
+            out.append({
+                "id": r.get("id", ""),
+                "task_id": meta_raw.get("task_id") or r.get("id", ""),
+                "title": r.get("title") or "",
+                "status": r.get("status") or "",
+                "steps": _safe_json_loads(r.get("steps"), []),
+                "created_at": r.get("created_at", ""),
+                "updated_at": r.get("updated_at", ""),
+                "project": r.get("project", "default"),
+                "profile": r.get("profile", "default"),
+                "session_id": r.get("session_id", ""),
+                "session_title": r.get("session_title", ""),
+                "tags": _safe_json_loads(r.get("tags"), []),
+                "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
+                "metadata": meta_raw,
+            })
+        return out
+
+    @_require_conn
+    def search_research_fts(self, query: str, user_id: str = None,
+                            project: str = None, profile: str = None,
+                            tags: List[str] = None,
+                            tags_match_all: bool = False,
+                            limit: int = 5) -> List[Dict]:
+        """DB-side research paper candidates via FTS5."""
+        rows = self._search_fts_rows(
+            "research_fts", "research_papers", query,
+            user_id=user_id, project=project, profile=profile,
+            tags=tags, tags_match_all=tags_match_all,
+            tags_col="keywords", limit=limit)
+        out = []
+        for r in rows:
+            meta_raw = _safe_json_loads(r.get("metadata"), {})
+            if not isinstance(meta_raw, dict):
+                meta_raw = {}
+            title = r.get("title") or ""
+            out.append({
+                "id": r.get("id", ""),
+                "title": title,
+                "authors": _safe_json_loads(r.get("authors"), []),
+                "year": r.get("year"),
+                "journal": r.get("journal") or "",
+                "abstract": r.get("abstract") or "",
+                "keywords": _safe_json_loads(r.get("keywords"), []),
+                "key_points": _safe_json_loads(r.get("key_points"), []),
+                "domain": r.get("domain") or "general",
+                "paper_type": r.get("paper_type") or "theory",
+                "importance_score": r.get("importance_score") if r.get("importance_score") is not None else 0.5,
+                "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
+                "created_at": r.get("created_at", ""),
+                "last_access_at": r.get("last_access_at", ""),
+                "project": r.get("project", "default"),
+                "profile": r.get("profile", "default"),
+                "metadata": meta_raw,
+            })
+        return out
+
+    @_require_conn
+    def search_notes_fts(self, query: str, user_id: str = None,
+                         project: str = None, profile: str = None,
+                         tags: List[str] = None,
+                         tags_match_all: bool = False,
+                         limit: int = 5) -> List[Dict]:
+        """DB-side research note candidates via FTS5."""
+        rows = self._search_fts_rows(
+            "notes_fts", "research_notes", query,
+            user_id=user_id, project=project, profile=profile,
+            tags=tags, tags_match_all=tags_match_all, limit=limit)
+        out = []
+        for r in rows:
+            out.append({
+                "id": r.get("id", ""),
+                "user_id": r.get("user_id", ""),
+                "topic": r.get("topic") or "",
+                "content": r.get("content") or "",
+                "linked_papers": _safe_json_loads(r.get("linked_papers"), []),
+                "tags": _safe_json_loads(r.get("tags"), []),
+                "project": r.get("project", "default"),
+                "profile": r.get("profile", "default"),
+                "created_at": r.get("created_at", ""),
+                "updated_at": r.get("updated_at", ""),
+                "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
+            })
+        return out
 
     @_require_conn
     def load_knowledge_parents(self, user_id: str = None,
@@ -1696,6 +2118,107 @@ class SqliteStore:
 
     @with_retry_on_busy()
     @_require_conn
+    def save_knowledge_batch(self, rows: List[Dict]) -> int:
+        """Batch upsert knowledge rows in one lock acquisition.
+
+        v1.3.2 (Phase 0): mirrors save_knowledge semantics (ownership guard,
+        explicit-access_count priority, content-change access bump) while
+        doing ONE owner SELECT and ONE executemany — chunked ingestion was
+        previously N sequential SELECT+upsert round-trips per document.
+        """
+        rows = [r for r in (rows or []) if isinstance(r, dict) and r.get("knowledge_id")]
+        if not rows:
+            return 0
+        with self._lock:
+            # Ownership guard in one query.
+            ids = [r["knowledge_id"] for r in rows]
+            existing = {}
+            for start in range(0, len(ids), 400):
+                chunk = ids[start:start + 400]
+                ph = ",".join("?" * len(chunk))
+                q = self._conn.execute(
+                    f"SELECT id, user_id, content FROM knowledge_memory WHERE id IN ({ph})",
+                    tuple(chunk))
+                for row in q.fetchall():
+                    existing[row["id"]] = row
+            params = []
+            for r in rows:
+                kid = r["knowledge_id"]
+                user_id = r.get("user_id", "default")
+                meta = r.get("metadata") or {}
+                _acc = 0
+                _acc_explicit = 0
+                if isinstance(meta, dict):
+                    try:
+                        raw_acc = int(meta.get("access_count", 0) or 0)
+                    except (TypeError, ValueError):
+                        raw_acc = 0
+                    if raw_acc > 0:
+                        _acc = raw_acc
+                        _acc_explicit = 1
+                ex = existing.get(kid)
+                if ex is not None and ex["user_id"] != user_id:
+                    raise ValueError(
+                        f"knowledge id {kid!r} belongs to user {ex['user_id']!r}; "
+                        f"refusing overwrite by {user_id!r}"
+                    )
+                content = r.get("content", "")
+                content_changed = 1 if (
+                    ex is not None and (ex["content"] or "") != (content or "")
+                ) else 0
+                params.append((
+                    kid, r.get("domain", "general"), content,
+                    json.dumps(meta), r.get("trust_score", 0.5),
+                    r.get("entry_type", "fact"),
+                    json.dumps(r.get("prerequisites") or []),
+                    r.get("output_template", ""),
+                    user_id, r.get("project", "default"),
+                    r.get("profile", "default"), r.get("session_id", ""),
+                    r.get("session_title", ""),
+                    json.dumps(r.get("tags") or []),
+                    r.get("language", ""), _acc,
+                    r.get("origin_platform") or "",
+                    r.get("origin_client") or "",
+                    r.get("parent_id") or "",
+                    int(r.get("chunk_index", 0) or 0),
+                    int(r.get("chunk_total", 1) or 1),
+                    _acc_explicit, _acc, content_changed,
+                ))
+            self._conn.executemany("""
+                INSERT INTO knowledge_memory (id, domain, content, metadata, trust_score,
+                    entry_type, prerequisites, output_template, user_id, project, profile,
+                    session_id, session_title, tags, language, access_count,
+                    origin_platform, origin_client, parent_id, chunk_index, chunk_total,
+                    updated_at, last_access_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))
+                ON CONFLICT(id) DO UPDATE SET
+                    content=excluded.content, metadata=excluded.metadata,
+                    trust_score=excluded.trust_score, domain=excluded.domain,
+                    tags=excluded.tags, project=excluded.project,
+                    session_id=excluded.session_id, session_title=excluded.session_title,
+                    language=excluded.language,
+                    entry_type=excluded.entry_type,
+                    prerequisites=excluded.prerequisites,
+                    output_template=excluded.output_template,
+                    origin_platform=excluded.origin_platform,
+                    origin_client=excluded.origin_client,
+                    parent_id=excluded.parent_id,
+                    chunk_index=excluded.chunk_index,
+                    chunk_total=excluded.chunk_total,
+                    access_count=CASE
+                        WHEN ? = 1 THEN MAX(knowledge_memory.access_count, ?)
+                        WHEN ? = 1 THEN knowledge_memory.access_count + 1
+                        ELSE knowledge_memory.access_count
+                    END,
+                    updated_at=datetime('now'),
+                    last_access_at=datetime('now')
+                WHERE knowledge_memory.user_id = excluded.user_id
+            """, params)
+            self._maybe_commit()
+            return len(params)
+
+    @with_retry_on_busy()
+    @_require_conn
     def save_research_paper(self, paper_id: str, title: str, authors: List = None,
                             year: int = None, journal: str = None, abstract: str = "",
                             keywords: List = None, domain: str = "general",
@@ -1900,6 +2423,22 @@ class SqliteStore:
     @_require_conn
     def search_transcripts(self, query: str, user_id: str = None,
                            project: str = None, limit: int = 5) -> List[Dict]:
+        # v1.3.2 (Phase 0): FTS first (exact user/project semantics preserved),
+        # fall back to the legacy LIKE scan on FTS miss/unavailability.
+        if getattr(self, "_fts_enabled", False):
+            try:
+                fts_rows = self._search_fts_rows(
+                    "transcripts_fts", "session_transcripts", query,
+                    user_id=user_id, project=project, limit=limit,
+                    exact_user=True)
+                if fts_rows:
+                    out = []
+                    for r in fts_rows:
+                        r.pop("_fts_rank", None)
+                        out.append(r)
+                    return out
+            except Exception as exc:
+                logger.debug("transcripts FTS failed, falling back to LIKE: %s", exc)
         # Escape LIKE wildcards to prevent unintended broad matching
         safe_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where_parts = []
@@ -2093,7 +2632,65 @@ class SqliteStore:
                 rec["content"] = exp_by_sid[sid]
             else:
                 rec["content"] = rec.get("title", "")
+        # v1.3.2 (Phase 0): attach persisted retrieval traces (trace rows are
+        # keyed `<session>:trace` under stable_memory_key(user_id, ...)). Batch
+        # lookup, strictly scoped to this user; never fails the caller.
+        traces = {}
+        try:
+            traces = self.get_retrieval_traces_batch(user_id, sids)
+        except Exception:
+            logger.debug("get_recent_episodic trace batch failed", exc_info=True)
+        for rec in records:
+            sid = rec.get("session_id", "")
+            tr = traces.get(sid) if sid else None
+            if tr:
+                rec["trace"] = tr
         return records
+
+    @_require_conn
+    def get_retrieval_traces_batch(self, user_id: str,
+                                   session_ids: List[str]) -> Dict[str, Dict]:
+        """Batch-load persisted retrieval traces for *user_id*'s sessions.
+
+        v1.3.2 (Phase 0): the trace row created by _persist_retrieval_trace is
+        keyed by stable_memory_key(user_id, f"{session_id}:trace"). This is the
+        first consumer of that data in the reflection loop. Only a compact,
+        bounded subset of the trace is returned (never raw messages).
+        """
+        sids = [str(s) for s in (session_ids or []) if s]
+        if not sids or not self._conn:
+            return {}
+        key_to_sid = {
+            stable_memory_key(user_id, f"{sid}:trace"): sid for sid in sids
+        }
+        keys = list(key_to_sid.keys())
+        placeholders = ",".join("?" * len(keys))
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT session_id, trace FROM context_memory "
+                f"WHERE user_id=? AND session_id IN ({placeholders})",
+                [user_id] + keys,
+            ).fetchall()
+        out: Dict[str, Dict] = {}
+        for row in rows:
+            sid = key_to_sid.get(row["session_id"])
+            if not sid:
+                continue
+            raw = _safe_json_loads(row["trace"], {})
+            if not isinstance(raw, dict) or not raw:
+                continue
+            retrieved = raw.get("retrieved") or []
+            if isinstance(retrieved, list):
+                retrieved = retrieved[:20]
+            out[sid] = {
+                "schema": raw.get("schema", ""),
+                "query": str(raw.get("query") or "")[:200],
+                "retrieved": retrieved,
+                "retrieved_counts_by_source": raw.get("retrieved_counts_by_source") or {},
+                "top_n": raw.get("top_n", 0),
+                "captured_at": raw.get("captured_at", ""),
+            }
+        return out
 
     # ── Structured provenance query (v1.2.14) ──────────────
 
@@ -2756,7 +3353,7 @@ class SqliteStore:
             rows = self._conn.execute(
                 "SELECT name FROM sqlite_master "
                 "WHERE type='table' AND name NOT LIKE 'sqlite_%' "
-                "AND name NOT LIKE 'knowledge_fts%' ORDER BY name"
+                "AND name NOT LIKE '%_fts%' ORDER BY name"
             ).fetchall()
         return [str(row[0]) for row in rows]
 

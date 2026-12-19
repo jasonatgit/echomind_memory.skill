@@ -15,6 +15,12 @@ llm:
   # Optional: cheaper model for semantic retrieval scoring
   # semantic_model: ""
   # semantic_temperature: 0
+  # v1.3.2: retry policy + circuit breaker
+  retry_attempts: 3
+  retry_base_sleep: 0.5
+  retry_max_sleep: 30.0
+  circuit_fail_threshold: 5
+  circuit_cooldown_s: 30.0
 
 # ── Server ──
 server:
@@ -30,6 +36,10 @@ rl:
 # ── Reflection ──
 reflection:
   batch_size: [5, 12]
+  gate_enabled: false
+  gate_mode: shadow
+  gate_enforce: false
+  min_confidence: 0.65
 
 
 # ── Retrieval ──
@@ -41,6 +51,11 @@ retrieval:
   experience_limit: 5
   state_scan_limit: 1000
   state_sweep_interval_s: 60
+  near_dup:
+    enabled: true
+    similarity_threshold: 0.90
+  fts_all_tables: true
+  fts_trigram_enabled: true
 
 # v1.2.22: startup mirror limit + knowledge content cap (legacy 5,000/2,000)
 storage:
@@ -54,6 +69,9 @@ storage:
 hooks:
   max_context_chars: 8000   # cap for the injected <echomind-memory> block
   project: ""               # fixed project scope; empty = basename(cwd)
+  capture_transcript: true
+  redact_secrets: true
+  transcript_max_messages: 200
 
 
 # ── Database ──

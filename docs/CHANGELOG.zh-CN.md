@@ -1,5 +1,36 @@
 # EchoMind 更新日志
 
+## v1.3.2 — Phase 0：止血与度量补齐 (2026-12-19)
+
+补丁版本。**无 `user_version` 迁移**（保持 v15）；新增 5 张辅助 FTS5 虚拟表 + trigram 影子索引（由启动幂等构建，可通过 `retrieval.fts_all_tables` / `fts_trigram_enabled` 回退）。测试 **304 → 328 passed**（+24 新增用例）。
+
+### 核心改动（P0-A ~ P0-I）
+
+| 子项 | 领域 | 改动 |
+|---|---|---|
+| P0-A | LLM 重试与熔断 | `core/llm_client.py`：永久性 4xx（400/401/403/404/405/409/422）立即失败不重试；429/5xx 尊重 `Retry-After`（秒或 HTTP-date）并带抖动指数退避；连续失败达阈值后熔断（`circuit_fail_threshold` / `circuit_cooldown_s`），成功后清零；新增 `reset_runtime_state()` |
+| P0-B | trace→反思消费 | `sqlite_store.get_retrieval_traces_batch()`；`get_recent_episodic()` 按会话批量挂载精简 trace；`_prepare_reflection_context()` 注入 trace 摘要；`_process_reflection()` 输出 `trace_used` / `retrieval_traces` 并写入 reflection meta |
+| P0-C | 反思 gate 诚实化 + RL 窗口口径 | `_entry_hit_scores()` 优先读取 DB `knowledge_memory`（严格 `user_id` 过滤；仅 `access_count > 0` 视为观测）；gate 不再执行 `held_out_paired_gate(items, items)` 假比较，无真实两侧样本时输出 `shadow` / `insufficient` 结论且绝不丢弃反射；`_maybe_verify_improvement()` 的 `observed` 改为按最近 50 条 `hit_history` 时间窗口口径 |
+| P0-D | 全表 FTS + CJK trigram | `sqlite_store` 新增 `experience_fts` / `task_fts` / `research_fts` / `notes_fts` / `transcripts_fts` 外部内容 FTS5 + 对应 `*_fts_trigram`（SQLite 支持时）；新增 `search_experience_fts` / `search_task_fts` / `search_research_fts` / `search_notes_fts`，`search_transcripts` 升级为 FTS 优先 + LIKE 回退；`search_knowledge_fts` 对 CJK 走 trigram（短于 3 字符回退 LIKE）；`retrieve_for_task` 合并 DB FTS 与 legacy 结果；`get_table_names()` 排除全部 `%_fts%` 内部表 |
+| P0-E | 近重复候选抑制 v0 | 新增 `core/retrieval/near_dup.py`（`simhash64` / `hamming_distance` / `collapse_near_duplicates`）：同 `(user_id, project, profile)` 作用域内按 SimHash 汉明距离 + Jaccard 聚类，保留 chunk-0/覆盖度高/trust 高的代表，其余合并并在 metadata 记录 `near_dup_ids`；`retrieve_for_task` 在评分前去重（`retrieval.near_dup` 可配置关闭） |
+| P0-F | 写路径吞吐热点修复 | `knowledge_agent.add_document()` 删除全量 `store.items()` 扫描（哈希直查 O(1)，仅在 `_content_index` 为空时保留兼容回退）；新增 `SqliteStore.save_knowledge_batch()`（单锁一次 owner SELECT + executemany），`store()` 改为批量写入知识块；`evolution_agent.note_content()` 增量更新已知词缓存（不再每次写后清空全量重建）；`evolution_agent.detect()` 优先用 DB FTS 获取候选 |
+| P0-G | 租户隔离回归 | 新增跨租户 store/retrieve、`get_recent_episodic` trace、`_entry_hit_scores`、hook transcript 存储 key 的回归测试 |
+| P0-H | Hook 脱敏与 transcript 捕获 | 新增 `core/privacy.py`（`redact_secrets` / `redact_messages`）；`adapters/hooks_api.py` 新增 `_capture_transcript()` 将脱敏后的完整 transcript 增量写入 `session_transcripts`（按 `stable_memory_key(user_id, f"{client}:{session_id}")` 隔离），Claude Code 新增 `read_claude_transcript_full()` 保留 `tool_use` / `tool_result` 摘要；`hermes_provider.on_session_end` 保存 transcript 前应用脱敏；新增配置 `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
+| P0-I | 文档与版本同步 | 5 处版本号同步至 `1.3.2`；更新 `AGENTS.md`、`docs/API*.md`、`docs/INTEGRATIONS*.md`、`echomind_config.yaml`、`config.example.yaml`；旧规划 `doc/EchoMind演进规划-v1.3-v2.0.md` 归档至 `doc/archive/` |
+
+### 新增配置键
+
+- `llm.retry_attempts`（3）、`llm.retry_base_sleep`（0.5）、`llm.retry_max_sleep`（30.0）、`llm.circuit_fail_threshold`（5）、`llm.circuit_cooldown_s`（30.0）
+- `reflection.gate_mode`（`shadow`）、`reflection.gate_enforce`（`false`）、`reflection.min_confidence`（0.65）
+- `retrieval.near_dup.enabled`（`true`）、`retrieval.near_dup.similarity_threshold`（0.90）、`retrieval.fts_all_tables`（`true`）、`retrieval.fts_trigram_enabled`（`true`）
+- `hooks.capture_transcript`（`true`）、`hooks.redact_secrets`（`true`）、`hooks.transcript_max_messages`（200）
+
+### 实测与回归
+
+- 全量测试：**328 passed**（基线 304 + 新增 `tests/test_v132.py` 24 例）；`test_storage.py` 中 `TestKnowledgeFtsUpdateTrigger` 适配双索引触发器计数（17 vs 单索引 9）。
+- 吞吐验证（临时 DB，80 篇约 10 块/篇长文档，无 LLM）：前半段 avg 13.2ms → 后半段 avg 18.2ms，**比值 1.38×**（原分块写入衰减 ~11×）。
+- 向后兼容：`retrieval.engine=legacy` / `fts_all_tables=false` / `near_dup.enabled=false` / `hooks.capture_transcript=false` 均可单独回退；`PRAGMA user_version` 保持 15。
+
 ## v1.3.1 — 反射闸门修复、离线重放与 RL 可观测性 (2026-12-11)
 
 补丁版本。无 schema 迁移。测试 **294 → 304**。
@@ -83,7 +114,7 @@
 ### Known gap（已接受，v1.3.1 跟踪）
 
 - **近重复精度**：Core9 的「近重复误排为第一」从 0.5984 升至 **0.8197**（越低越好）。与上面的召回提升一并接受，而不是静默略去：关闭 FTS 可回到 0.5861，但在同一集合上 nDCG@10 会从 0.9745 降至 0.8744。正解（在候选生成阶段做近重复抑制）属 v1.4。
-- **弃答**：Core9 的 `abstention_failure_rate` 在 v1.2.22 与 v1.3.0 **都是 1.0000**——系统从不返回空结果集。产品已算出 `evidence.sufficiency` 与 `abstain_recommended`，但 `/api/memory/retrieve` 把它们嵌在 `evidence` 里，基准的弃答计数不读该字段，因此弃答从未被端到端度量。接线属 v1.3.1。
+- **弃答**：v1.3.1 首次真正度量（见下）。在此之前，基准把弃答判定为“结果列表是否为空”，而产品任何版本都不返回空列表，因此 `abstention_failure_rate` 在 v1.2.22 与 v1.3.0 **恒为 1.0000**，不携带任何信息。现在读取 `evidence.abstain_recommended` 后，信号在不同数据集间分化明显：FEVER+VITAMINC 在 **8/55** 道不可答问题上弃答（0.1455），而 SQuAD2 为 **0/68**——后者是真实能力缺口，不是度量缺口。
 - **分块写入吞吐**：关闭构建期截断（`clip_chars=100000`）后，LongMemEval 每条被切成 **约 9.5 块**（2,250 个 parent → 21,400 行，块均 1,097 字符，库 215MB），且 ingest 吞吐从前半段到后半段衰减约 **11 倍**。Core9 未触发，因为其 LongMemEval 输入仍按 2k 构建（每条一块）。推荐长文档部署前需先做 profiling。
 - **OverAnswer**：目标为 ≤0.20；v1.3.0 产品 evidence 值 **0.2778**（SQuAD2 bench verifier 0.2121）。发布决定：作为显式 known gap 接受，不静默放宽；answer-shape/更强 verifier 放 v1.3.1。
 - **Full-LME**：Core9 的 LongMemEval 仍按 2k 构建；10 题 full-content 子集 R@10 **0.8 vs 0.4**（v1.2.22），但完整 LongMemEval 未在可用窗口内跑完。

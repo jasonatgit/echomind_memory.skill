@@ -173,6 +173,12 @@ Both hook endpoints require `X-API-Key` when `server.api_key` or
 `ECHOMIND_API_KEY` is configured. Non-object JSON bodies are accepted and
 answered with the same empty fail-open responses.
 
+> **v1.3.2 (Phase 0):** Hooks additionally persist a redacted full-transcript
+delta into `session_transcripts` (`stable_memory_key(user_id, f"{client}:{session_id}")`),
+and Claude Code preserves `tool_use`/`tool_result` summaries. Config:
+`hooks.capture_transcript` (default true), `hooks.redact_secrets` (default true),
+`hooks.transcript_max_messages` (default 200).
+
 ### MCP Tools
 
 The MCP protocol exposes the following tools (via `POST /mcp` or `mcp_gateway.py` stdio):
@@ -194,3 +200,5 @@ The MCP protocol exposes the following tools (via `POST /mcp` or `mcp_gateway.py
 - `GET /metrics` emits Prometheus text: `echomind_up`, `echomind_uptime_seconds`, `echomind_info{version}`, `echomind_memory_rows{table}`, `echomind_fts_rows`, and `echomind_db_bytes`.
 - Every response carries `X-Request-ID`. A valid client-supplied ID is echoed; otherwise a UUID is generated, and the ID is included in slow/error logs.
 - `echomind reindex --rechunk` (CLI) re-chunks legacy long rows without changing parent IDs; use `--dry-run` to preview. Existing rows are not auto-rechunked on upgrade.
+
+> **v1.3.2 (Phase 0) new config keys:** `llm.retry_attempts/retry_base_sleep/retry_max_sleep/circuit_fail_threshold/circuit_cooldown_s`; `reflection.gate_mode` (`shadow`) / `gate_enforce` (`false`) / `min_confidence` (0.65); `retrieval.near_dup.enabled/similarity_threshold`, `retrieval.fts_all_tables`, `retrieval.fts_trigram_enabled`; `hooks.capture_transcript/redact_secrets/transcript_max_messages`.

@@ -173,6 +173,8 @@
 配置 `server.api_key` 或 `ECHOMIND_API_KEY` 时，两个 Hook 端点都要求 `X-API-Key`。
 非对象 JSON 请求体同样被接受，并返回相同的空 fail-open 响应。
 
+> **v1.3.2（Phase 0）：** 两个 Hook 在原有每轮 `context_memory` 之外，还将脱敏后的完整 transcript 增量写入 `session_transcripts`（key=`stable_memory_key(user_id, f"{client}:{session_id}")`）；Claude Code 额外保留 `tool_use`/`tool_result` 摘要（`read_claude_transcript_full`）。相关配置：`hooks.capture_transcript`（默认 `true`）、`hooks.redact_secrets`（默认 `true`）、`hooks.transcript_max_messages`（默认 200）。
+
 ## MCP 工具
 
 MCP 协议暴露以下工具（经 `POST /mcp` 或 `mcp_gateway.py` stdio）：
@@ -194,3 +196,5 @@ MCP 协议暴露以下工具（经 `POST /mcp` 或 `mcp_gateway.py` stdio）：
 - `GET /metrics` 输出 Prometheus 文本：`echomind_up`、`echomind_uptime_seconds`、`echomind_info{version}`、`echomind_memory_rows{table}`、`echomind_fts_rows`、`echomind_db_bytes`。
 - 所有响应带 `X-Request-ID`。合法的客户端 ID 原样返回，否则生成 UUID；慢请求/错误日志会带上该 ID。
 - `echomind reindex --rechunk`（CLI）对旧长文重新分块，保持 parent ID 不变；可用 `--dry-run` 预览。升级时不会自动重分块旧数据。
+
+> **v1.3.2（Phase 0）新增配置键：** `llm.retry_attempts/retry_base_sleep/retry_max_sleep/circuit_fail_threshold/circuit_cooldown_s`；`reflection.gate_mode`（`shadow`）/`gate_enforce`（`false`）/`min_confidence`（0.65）；`retrieval.near_dup.enabled/similarity_threshold`、`retrieval.fts_all_tables`、`retrieval.fts_trigram_enabled`；`hooks.capture_transcript/redact_secrets/transcript_max_messages`。

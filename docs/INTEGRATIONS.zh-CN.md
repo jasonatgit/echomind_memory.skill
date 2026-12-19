@@ -240,6 +240,8 @@ V1 回退默认**静默**。需要诊断时设 `ECHOMIND_DEBUG=1`（写 OpenCode
 配置 `server.api_key` 或 `ECHOMIND_API_KEY` 时，两个端点都要求 `X-API-Key`。
 注入上限由 `hooks.max_context_chars` 控制（默认 8000）。
 
+> **v1.3.2（Phase 0）：** Hook 额外将脱敏后的完整 transcript 增量写入 `session_transcripts`（按用户/客户端隔离），Claude Code 保留 `tool_use`/`tool_result` 摘要；配置：`hooks.capture_transcript`（默认 `true`）、`hooks.redact_secrets`（默认 `true`）、`hooks.transcript_max_messages`（默认 200）。
+
 ## 排障
 
 | 现象 | 检查 |

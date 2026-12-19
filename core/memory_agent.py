@@ -149,10 +149,22 @@ class MainMemoryAgent:
             cfg_pragmas = self.cfg.get_section("db").get("pragmas")
         except Exception:
             cfg_pragmas = None
+        try:
+            fts_all_tables = bool(self.cfg.get(
+                "retrieval", "fts_all_tables", default=True))
+        except Exception:
+            fts_all_tables = True
+        try:
+            fts_trigram_enabled = bool(self.cfg.get(
+                "retrieval", "fts_trigram_enabled", default=True))
+        except Exception:
+            fts_trigram_enabled = True
         self.db = SqliteStore(
             db_path,
             pragmas=cfg_pragmas if isinstance(cfg_pragmas, list) else None,
-            load_limit=self._load_limit)
+            load_limit=self._load_limit,
+            fts_all_tables=fts_all_tables,
+            fts_trigram_enabled=fts_trigram_enabled)
 
         # Optional context-propagating thread spawner (Hermes v0.23 passes
         # spawn_context_thread). Core stays framework-agnostic; without one we
@@ -994,21 +1006,17 @@ class MainMemoryAgent:
         # v1.2.14: tags plumbed through to the agent-level filters.
         knowledge_hits = []
         if self._retrieval_engine == "fts" and self._persistence_enabled:
-            # unicode61 treats contiguous Chinese prose as one token, so an
-            # unsegmented CJK query would silently miss rows. Route CJK through
-            # the DB-side gram search instead of relying on the truncated RAM
-            # mirror. English keeps BM25 ordering, with lexical search used only
-            # when FTS5 is unavailable or returns nothing.
-            has_cjk = bool(re.search(r"[\u4e00-\u9fff]", task_context or ""))
-            if not has_cjk:
-                try:
-                    knowledge_hits = self.db.search_knowledge_fts(
-                        task_context, user_id=user_id, project=project,
-                        profile=profile, tags=tags, tags_match_all=tags_match_all,
-                        limit=5)
-                except Exception as exc:
-                    logger.debug("FTS knowledge search failed, falling back: %s", exc)
-                    knowledge_hits = []
+            # v1.3.2 (Phase 0): search_knowledge_fts supports CJK via the trigram
+            # index and returns [] for short (<3 char) CJK queries; lexical
+            # LIKE remains the fallback below when FTS is unavailable/empty.
+            try:
+                knowledge_hits = self.db.search_knowledge_fts(
+                    task_context, user_id=user_id, project=project,
+                    profile=profile, tags=tags, tags_match_all=tags_match_all,
+                    limit=5)
+            except Exception as exc:
+                logger.debug("FTS knowledge search failed, falling back: %s", exc)
+                knowledge_hits = []
             if not knowledge_hits:
                 try:
                     knowledge_hits = self.db.search_knowledge_like(
@@ -1028,12 +1036,51 @@ class MainMemoryAgent:
         # a better-ranked legacy candidate.
         knowledge_hits = self._merge_knowledge_hits(
             knowledge_hits, legacy_knowledge, limit=10)
+        # v1.3.2 (Phase 0): near-duplicate candidate suppression v0 before
+        # scoring/diversification. Disabled if similarity_threshold >= 1.0.
+        try:
+            near_cfg = retrieval_cfg.get("near_dup", {}) or {}
+            if near_cfg.get("enabled", True) and knowledge_hits:
+                from .retrieval.near_dup import collapse_near_duplicates
+                knowledge_hits = collapse_near_duplicates(
+                    knowledge_hits, query=task_context,
+                    similarity_threshold=float(near_cfg.get("similarity_threshold", 0.90)),
+                )
+        except Exception as exc:
+            logger.debug("near-dup collapse skipped: %s", exc)
         retrieved["knowledge"] = knowledge_hits
-        retrieved["experience"] = self.experience_agent.find_similar_tasks(
+        legacy_experience = self.experience_agent.find_similar_tasks(
             task_context=task_context, task_type=features["task_type"],
             user_id=user_id, project=project, session_id=session_id,
             min_success_rate=exp_min_rate, limit=exp_top_k,
             profile=profile, tags=tags, tags_match_all=tags_match_all)
+        experience_hits = legacy_experience
+        if self._retrieval_engine == "fts" and self._persistence_enabled:
+            try:
+                db_exp = self.db.search_experience_fts(
+                    task_context, user_id=user_id, project=project,
+                    profile=profile, tags=tags, tags_match_all=tags_match_all,
+                    limit=exp_top_k) if hasattr(self.db, "search_experience_fts") else []
+                if db_exp:
+                    if session_id:
+                        db_exp = [r for r in db_exp if r.get("session_id") == session_id]
+                    if exp_min_rate > 0.5:
+                        db_exp = [r for r in db_exp if r.get("success")]
+                    merged_exp = []
+                    seen_exp = set()
+                    for r in list(db_exp) + list(legacy_experience or []):
+                        rid = r.get("id") or (r.get("metadata") or {}).get("id") or ""
+                        if rid and rid in seen_exp:
+                            continue
+                        if rid:
+                            seen_exp.add(rid)
+                        merged_exp.append(r)
+                        if len(merged_exp) >= max(1, int(exp_top_k)):
+                            break
+                    experience_hits = merged_exp
+            except Exception as exc:
+                logger.debug("FTS experience search failed, falling back: %s", exc)
+        retrieved["experience"] = experience_hits
         if features["has_history"]:
             if task_id:
                 composite_id = stable_memory_key(user_id, task_id)
@@ -1046,15 +1093,64 @@ class MainMemoryAgent:
                     tp["user_id"] = user_id
                 retrieved["task_progress"] = tp
             else:
-                retrieved["task_history"] = self.task_agent.get_recent_tasks(
+                legacy_tasks = self.task_agent.get_recent_tasks(
                     user_id=user_id, task_type=features["task_type"],
                     project=project, limit=5,
                     profile=profile)
+                task_hits = legacy_tasks
+                if self._retrieval_engine == "fts" and self._persistence_enabled:
+                    try:
+                        db_tasks = self.db.search_task_fts(
+                            task_context, user_id=user_id, project=project,
+                            profile=profile, tags=tags, tags_match_all=tags_match_all,
+                            limit=5) if hasattr(self.db, "search_task_fts") else []
+                        if db_tasks:
+                            merged_tasks = []
+                            seen_t = set()
+                            for r in list(db_tasks) + list(legacy_tasks or []):
+                                rid = r.get("id") or r.get("task_id") or r.get("title") or ""
+                                if rid and rid in seen_t:
+                                    continue
+                                if rid:
+                                    seen_t.add(rid)
+                                merged_tasks.append(r)
+                                if len(merged_tasks) >= 5:
+                                    break
+                            task_hits = merged_tasks
+                    except Exception as exc:
+                        logger.debug("FTS task search failed, falling back: %s", exc)
+                retrieved["task_history"] = task_hits
         if features.get("requires_research"):
-            retrieved["research"] = self.research_agent.search_papers(
+            legacy_research = self.research_agent.search_papers(
                 query=task_context, domain=features.get("research_domain"),
                 user_id=user_id, project=project, top_k=research_top_k,
                 profile=profile, tags=tags, tags_match_all=tags_match_all)
+            research_hits = legacy_research
+            if self._retrieval_engine == "fts" and self._persistence_enabled:
+                try:
+                    db_research = self.db.search_research_fts(
+                        task_context, user_id=user_id, project=project,
+                        profile=profile, tags=tags, tags_match_all=tags_match_all,
+                        limit=research_top_k) if hasattr(self.db, "search_research_fts") else []
+                    if db_research:
+                        rdom = features.get("research_domain")
+                        if rdom and rdom != "general":
+                            db_research = [r for r in db_research if r.get("domain") == rdom]
+                        merged_research = []
+                        seen_r = set()
+                        for r in list(db_research) + list(legacy_research or []):
+                            rid = r.get("id") or r.get("title") or ""
+                            if rid and rid in seen_r:
+                                continue
+                            if rid:
+                                seen_r.add(rid)
+                            merged_research.append(r)
+                            if len(merged_research) >= max(1, int(research_top_k)):
+                                break
+                        research_hits = merged_research
+                except Exception as exc:
+                    logger.debug("FTS research search failed, falling back: %s", exc)
+            retrieved["research"] = research_hits
 
         if self._persistence_enabled:
             recent_contexts = self.db.search_context(user_id, platform=platform, limit=context_limit, profile=profile)
@@ -2020,9 +2116,12 @@ class MainMemoryAgent:
                             "origin_client": origin_client_norm,
                             "envelope": envelope,
                         }, entry_id=chunk["id"])
-                    # P-*: invalidate known-term cache after write so a new term is
-                    # not re-misclassified as novel next time.
-                    self._invalidate_core_term_cache(user_id)
+                    # P-*: v1.3.2 (Phase 0): incrementally add new grams to any
+                    # built known-term cache instead of invalidating the whole
+                    # per-user cache (which forced a full rebuild on next detect).
+                    if kb_chunks:
+                        for chunk in kb_chunks:
+                            self.evolution_agent.note_content(user_id, research_domain, chunk["content"])
 
                 with self.db.transaction():
                     # B-1 fix: persist the RAW nested preferences (the
@@ -2059,6 +2158,9 @@ profile=profile, language=lang,
                         profile=profile,
                         origin_client=origin_client_norm)
                     if extract_knowledge and kb_chunks and kb_metadata and not existing_kb:
+                        # v1.3.2 (Phase 0): build all rows and batch-upsert in one
+                        # executemany (one owner SELECT, one lock acquisition).
+                        kb_rows = []
                         for chunk in kb_chunks:
                             chunk_meta = dict(kb_metadata)
                             chunk_meta.update({
@@ -2066,22 +2168,30 @@ profile=profile, language=lang,
                                 "chunk_index": chunk["index"],
                                 "chunk_total": chunk["total"],
                             })
-                            self.db.save_knowledge(
-                                knowledge_id=chunk["id"],
-                                domain=research_domain,
-                                content=chunk["content"],
-                                metadata=chunk_meta,
-                                project=project,
-                                session_id=session_id or "",
-                                session_title=session_title, tags=task_tags,
-                                profile=profile,
-                                user_id=user_id,
-                                language=lang,
-                                origin_platform=origin_platform,
-                                origin_client=origin_client_norm,
-                                parent_id=parent_id,
-                                chunk_index=chunk["index"],
-                                chunk_total=chunk["total"])
+                            kb_rows.append({
+                                "knowledge_id": chunk["id"],
+                                "domain": research_domain,
+                                "content": chunk["content"],
+                                "metadata": chunk_meta,
+                                "project": project,
+                                "session_id": session_id or "",
+                                "session_title": session_title,
+                                "tags": task_tags,
+                                "profile": profile,
+                                "user_id": user_id,
+                                "language": lang,
+                                "origin_platform": origin_platform,
+                                "origin_client": origin_client_norm,
+                                "parent_id": parent_id,
+                                "chunk_index": chunk["index"],
+                                "chunk_total": chunk["total"],
+                            })
+                        if hasattr(self.db, "save_knowledge_batch"):
+                            self.db.save_knowledge_batch(kb_rows)
+                        else:
+                            for row in kb_rows:
+                                kw = {k: v for k, v in row.items() if k != "knowledge_id"}
+                                self.db.save_knowledge(knowledge_id=row["knowledge_id"], **kw)
                     if exp_data:
                         self.db.save_experience(user_id, exp_data["task_type"], success,
                                      exp_data["steps"],
@@ -2118,7 +2228,8 @@ profile=profile, language=lang, experience_id=exp_id,
                                                      knowledge_id=kb_id,
                                                      origin_agent=platform or "default",
                                                      origin_session_id=session_id or "",
-                                                     origin_turn=turn)
+                                                     origin_turn=turn,
+                                                     project=project, profile=profile)
 
             # Store experience to in-memory agent (both persistence and non-persistence paths)
             if self._persistence_enabled:
@@ -2623,13 +2734,20 @@ profile=profile, language=lang, experience_id=exp_id,
             hits = self.db.get_hit_history(user_id, limit=50)
             hits_bool = [bool(r["hit"]) for r in hits]
             baseline_bool = self._baseline_hits.get(user_id) or []
-            # Recuris absorption #3 (fingerprint): how many of this user's
-            # knowledge entries were actually observed (access_count > 0) —
-            # an entry never retrieved has no observation, so a window with
-            # zero observed coverage carries no learning signal.
-            observed = self.db._conn.execute(
-                "SELECT count(*) FROM knowledge_memory "
-                "WHERE user_id=? AND access_count > 0", (user_id,)).fetchone()[0]
+            # v1.3.2 (Phase 0): observed count is WINDOW-scoped, matching the
+            # 50-row hit_history window. Previously it counted all historical
+            # rows with access_count>0, so a single old hit masked a window
+            # with zero fresh observations (asymmetric scope).
+            since = None
+            if hits:
+                since = hits[-1].get("ts")
+            if since:
+                observed = self.db._conn.execute(
+                    "SELECT count(*) FROM knowledge_memory "
+                    "WHERE user_id=? AND access_count > 0 AND last_access_at >= ?",
+                    (user_id, since)).fetchone()[0]
+            else:
+                observed = 0
         except Exception as e:
             logger.debug("verify_improvement fetch failed: %s", e)
             return
@@ -2937,7 +3055,8 @@ profile=profile, language=lang, experience_id=exp_id,
     def _detect_knowledge_evolution(self, content: str, user_id: str, domain: str = "general",
                                     knowledge_id: str = "",
                                     origin_agent: str = "", origin_session_id: str = "",
-                                    origin_turn: int = 0):
+                                    origin_turn: int = 0,
+                                    project: str = None, profile: str = None):
         """Scan existing knowledge via Jaccard, classify relations, write evolution records.
 
         See core.agents.evolution_agent.KnowledgeEvolutionAgent.detect.
@@ -2945,7 +3064,7 @@ profile=profile, language=lang, experience_id=exp_id,
         return self.evolution_agent.detect(
             content, user_id, domain, knowledge_id=knowledge_id,
             origin_agent=origin_agent, origin_session_id=origin_session_id,
-            origin_turn=origin_turn)
+            origin_turn=origin_turn, project=project, profile=profile)
 
     # ── P3-2: Entity extraction ────────────────────────
 

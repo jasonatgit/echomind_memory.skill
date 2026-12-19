@@ -643,10 +643,22 @@ class EchomindMemoryProvider(_MemoryProviderBase):
             # Save full transcript for session search
             if self._agent and getattr(self._agent, "_persistence_enabled", False):
                 try:
+                    # v1.3.2 (Phase 0): redact secrets before persisting the
+                    # raw transcript (default on; configurable via hooks.redact_secrets).
+                    try:
+                        from core.config_manager import get_config_manager
+                        _redact = bool(get_config_manager().get(
+                            "hooks", "redact_secrets", True))
+                    except Exception:
+                        _redact = True
+                    _msgs = messages
+                    if _redact:
+                        from core.privacy import redact_messages
+                        _msgs = redact_messages(messages)
                     self._agent.db.save_transcript(
                         self._session_id,
                         self._user_id,
-                        messages,
+                        _msgs,
                         project=self._project_id,
                         profile=self._profile,
                     )

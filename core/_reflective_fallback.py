@@ -252,6 +252,18 @@ def _process_reflection(
             min_conf = config.get("min_confidence", min_conf)
     except Exception:
         pass
+
+    # v1.3.2 (Phase 0): collect compact retrieval traces carried by the
+    # episodic records (attached by get_recent_episodic) so the attribution/
+    # meta layer records what was retrieved when the reflected sessions ran.
+    _record_traces = []
+    for r in (records or []):
+        if isinstance(r, dict) and isinstance(r.get("trace"), dict) and r["trace"]:
+            _record_traces.append({
+                "session_id": r.get("session_id", ""),
+                "trace": r["trace"],
+            })
+    output["trace_used"] = bool(_record_traces)
     confidence = output.get("confidence", 0.0)
     if confidence < min_conf:
         logger.debug(
@@ -275,73 +287,66 @@ def _process_reflection(
     gate_enabled = False
     gate_reg_cap = 1
     gate_n_boot = 3000
+    gate_mode = "shadow"
+    gate_enforce = False
     try:
         if config is not None:
             gate_enabled = bool(config.get("gate_enabled", False))
             gate_reg_cap = int(config.get("gate_reg_cap", 1))
             gate_n_boot = int(config.get("gate_n_boot", 3000))
+            gate_mode = str(config.get("gate_mode", "shadow") or "shadow").lower()
+            gate_enforce = bool(config.get("gate_enforce", False))
     except Exception:
         pass
-    if gate_enabled and memory_agent is not None and store is not None:
+    if gate_enabled and gate_mode != "off" and memory_agent is not None and store is not None:
         try:
-            from .learning.paired_gate import held_out_paired_gate
-            # Historical per-entry hit rate as the paired sample. The store's
-            # hit_history is event-level; the gate consumes entry-level scores
-            # derived from the current knowledge rows (access_count-based),
-            # which is the observable "was this entry useful" signal.
+            # v1.3.2 (Phase 0): _entry_hit_scores prefers DB-observed rows
+            # (access_count > 0 only). The old held_out_paired_gate(items, items)
+            # compared identical sides — a fake comparison. Without real paired
+            # before/after evidence the honest outcome is a SHADOW verdict (no
+            # action), not a fabricated significance test.
             items = _entry_hit_scores(store, memory_agent, user_id)
-            # v1.2.19 audit (P2-A): the admission gate previously compared each
-            # entry with ITSELF (base_items vs dict(base_items)) — identical
-            # sides make every diff zero, the gate always abstains, and nothing
-            # is ever rejected; the "validation-gated ablation" promise was a
-            # no-op. There is no true post-merge sample at reflection time, so
-            # the honest thing is to abstain AS A POLICY whenever the candidates
-            # we would admit have no observed evidence — not to fake a
-            # significant result. Whether to merge is the caller's call, so this
-            # surfaces the verdict in output["gate"] and takes no action unless
-            # the (default-disabled) gate is enabled.
-            if not items:
+            observed_n = len(items)
+            if observed_n < 2:
                 logger.info(
-                    "reflection gate: no observed knowledge entries — "
-                    "abstaining on ADMISSION only; the reflection itself is "
-                    "still consumed below")
+                    "reflection gate: only %d observed entries — shadow abstain",
+                    observed_n)
                 output["gate"] = {
                     "accept": False, "status": "insufficient",
-                    "reason": "no observed entries in the gate", "n_items": 0}
-                # NOTE: deliberately NOT returning here. An earlier version
-                # returned the output early, which skipped the whole
-                # "consume the reflection" block below — so enabling the gate
-                # made reflections *disappear* (no semantic merge, no
-                # preference update, nothing persisted) instead of merely
-                # declining to admit new knowledge. Abstaining on admission and
-                # discarding the reflection are different decisions; only the
-                # former is what a gate means.
-            elif len(items) < 2:
-                logger.info(
-                    "reflection gate: too few observed entries (n=%d) to "
-                    "resolve the paired test — abstaining on admission",
-                    len(items))
-                output["gate"] = {
-                    "accept": False, "status": "insufficient",
-                    "reason": f"only {len(items)} observed entry",
-                    "n_items": len(items)}
+                    "mode": "shadow",
+                    "reason": f"only {observed_n} observed entries",
+                    "n_items": observed_n,
+                }
             else:
-                verdict = held_out_paired_gate(
-                    items, items,
-                    reg_cap=gate_reg_cap, n_boot=gate_n_boot)
-                # With identical sides every diff is zero, so this comparison
-                # cannot reject on real evidence — the honest verdict is
-                # "evidence not yet measured", not "significant".
-                verdict["status"] = "not_significant"
-                verdict["reason"] = (
-                    "post-merge evidence not yet measured — abstaining (see "
-                    "_maybe_verify_improvement for the post-merge check)")
-                output["gate"] = verdict
+                paired = None
+                getter = getattr(store, "get_gate_paired_samples", None)
+                if callable(getter):
+                    try:
+                        paired = getter(user_id)
+                    except Exception:
+                        paired = None
+                if paired and gate_mode == "enforce" and gate_enforce:
+                    from .learning.paired_gate import held_out_paired_gate
+                    base_i, cand_i = paired
+                    verdict = held_out_paired_gate(
+                        base_i, cand_i, reg_cap=gate_reg_cap, n_boot=gate_n_boot)
+                    verdict["mode"] = "enforce"
+                    output["gate"] = verdict
+                else:
+                    output["gate"] = {
+                        "accept": False, "status": "shadow",
+                        "mode": "shadow",
+                        "reason": "shadow evaluation: post-merge paired evidence not measured yet",
+                        "n_items": observed_n,
+                    }
         except Exception as e:
             # Gate failure must never block the reflection pipeline.
             logger.warning("reflection gate failed (open path): %s", e)
 
     # Consume the reflection into the memory stores.
+    # v1.3.2 (Phase 0): expose trace usage on the returned output too.
+    output["trace_used"] = bool(_record_traces)
+    output["retrieval_traces"] = _record_traces[:8]
     if memory_agent is not None:
         knowledge_agent = getattr(memory_agent, "knowledge_agent", None)
         if knowledge_agent is not None:
@@ -410,7 +415,11 @@ def _process_reflection(
             # component decision.
             "attribution": output.get("attribution", "empty"),
         },
-        "meta": {"source": output.get("source", "reflection")},
+        "meta": {
+            "source": output.get("source", "reflection"),
+            "trace_used": bool(output.get("trace_used", False)),
+            "retrieval_traces": _record_traces[:8],
+        },
     }
     if store is not None:
         _save_reflection(record, store, memory_agent)
@@ -438,6 +447,29 @@ def _prepare_reflection_context(records):
         all_raw += " " + txt
     record_text = "\n".join(f"- {t}" for t in texts[:10])
     keyword_text = ", ".join(keywords[:8])
+    trace_lines = []
+    for r in (records or []):
+        if not isinstance(r, dict):
+            continue
+        tr = r.get("trace")
+        if not isinstance(tr, dict) or not tr:
+            continue
+        tr_query = str(tr.get("query") or "")[:200].replace("\n", " ")
+        src_counts = tr.get("retrieved_counts_by_source") or {}
+        top_ids = [
+            f"{h.get('id', '')}:{h.get('source', '')}"
+            for h in (tr.get("retrieved") or [])[:10]
+            if isinstance(h, dict)
+        ]
+        trace_lines.append(
+            f"- session={r.get('session_id', '')} query=\"{tr_query}\" "
+            f"top_n={tr.get('top_n', 0)} sources={src_counts} "
+            f"top_ids={','.join(top_ids)}")
+        if len(trace_lines) >= 8:
+            break
+    if trace_lines:
+        record_text += ("\n\nRetrieval traces (from the sessions being reflected on; "
+                        "use for attribution):\n" + "\n".join(trace_lines))
     from .lang_utils import detect_language, get_prompt
     lang = detect_language(all_raw)
     prompt = get_prompt("reflect", lang, keywords=keyword_text, records=record_text)
@@ -450,11 +482,30 @@ def _entry_hit_scores(store, memory_agent, user_id: str) -> dict:
     """Per-entry observability scores for the paired gate (Recuris #4).
 
     Returns {entry_id: score} where score = min(1.0, access_count / 5) for
-    this user's knowledge entries — access_count is the entry-level "was this
-    memory actually retrieved" counter, so an entry with 0 has NO observation
-    (the fingerprint principle). Bounded to the user's own tenant.
+    this user's knowledge entries. v1.3.2 (Phase 0): read from SQLite when
+    available (only rows observed via access_count > 0), falling back to the
+    in-memory store only for fake/offline stores without a DB.
     """
     scores = {}
+    try:
+        conn = getattr(store, "_conn", None)
+        if conn is not None:
+            with store._lock:
+                rows = conn.execute(
+                    "SELECT id, access_count FROM knowledge_memory "
+                    "WHERE user_id=? AND access_count > 0",
+                    (user_id,),
+                ).fetchall()
+            for row in rows:
+                try:
+                    acc = int(row[1] or 0)
+                except (TypeError, ValueError):
+                    acc = 0
+                if acc > 0:
+                    scores[row[0]] = min(1.0, acc / 5.0)
+            return scores
+    except Exception:
+        logger.debug("_entry_hit_scores DB read failed; falling back", exc_info=True)
     knowledge_agent = getattr(memory_agent, "knowledge_agent", None)
     if knowledge_agent is None:
         return scores
@@ -469,7 +520,8 @@ def _entry_hit_scores(store, memory_agent, user_id: str) -> dict:
                 acc = int(acc)
             except (TypeError, ValueError):
                 acc = 0
-            scores[entry_id] = min(1.0, acc / 5.0)
+            if acc > 0:
+                scores[entry_id] = min(1.0, acc / 5.0)
     except Exception:
         pass
     return scores

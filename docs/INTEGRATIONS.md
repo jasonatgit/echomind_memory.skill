@@ -265,6 +265,8 @@ Both endpoints require `X-API-Key` when `server.api_key` or
 `ECHOMIND_API_KEY` is configured. Context is capped by
 `hooks.max_context_chars` (default 8000).
 
+> **v1.3.2 (Phase 0):** Hooks also persist a redacted full-transcript delta into `session_transcripts` (tenant/client scoped); Claude Code keeps `tool_use`/`tool_result` summaries. Config: `hooks.capture_transcript` (default true), `hooks.redact_secrets` (default true), `hooks.transcript_max_messages` (default 200).
+
 ---
 
 ## Troubleshooting

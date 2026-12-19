@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from core.config_manager import get_config_manager
 from core.context_block import format_memory_block, records_to_items
+from core.privacy import redact_messages, redact_secrets
 from core.storage.sqlite_store import stable_memory_key
 
 logger = logging.getLogger("EchoMind.Hooks")
@@ -225,6 +226,92 @@ def read_claude_transcript(path: Optional[str],
         return []
 
 
+def _summarize_tool_input(tool_input: Any) -> str:
+    """Bounded, redacted one-line summary of a tool_use input block."""
+    if isinstance(tool_input, str):
+        text = tool_input
+    else:
+        try:
+            text = json.dumps(tool_input, ensure_ascii=False)
+        except Exception:
+            text = str(tool_input)
+    text = redact_secrets(text)
+    text = " ".join(text.split())
+    return text[:1000]
+
+
+def read_claude_transcript_full(path: Optional[str],
+                                limit: int = 200) -> List[Dict[str, str]]:
+    """Read a Claude Code JSONL transcript including tool blocks (v1.3.2).
+
+    Unlike read_claude_transcript (which keeps only user/assistant text for
+    the per-turn pair), this keeps redacted tool_use / tool_result summaries
+    so the captured session transcript reflects what the agent actually did.
+    Sidechain (subagent) rows are skipped; output is bounded by *limit*.
+    """
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            size = fh.tell()
+            start = max(0, size - TRANSCRIPT_TAIL_BYTES)
+            fh.seek(start)
+            raw = fh.read().decode("utf-8", "replace")
+        lines = raw.splitlines()
+        if start > 0 and lines:
+            lines = lines[1:]
+        messages: List[Dict[str, str]] = []
+        for line in lines:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+            except (json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(obj, dict) or obj.get("isSidechain") is True:
+                continue
+            msg = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+            role = (msg.get("role") or obj.get("role")
+                    or (obj.get("type") if obj.get("type") in ("user", "assistant") else ""))
+            content = msg.get("content") if msg else obj.get("content")
+            if isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        continue
+                    btype = block.get("type")
+                    if btype in ("text", "input_text"):
+                        text = str(block.get("text") or "").strip()
+                        if text:
+                            messages.append({"role": role or "user",
+                                             "content": text[:MAX_MESSAGE_CHARS]})
+                    elif btype == "tool_use":
+                        name = str(block.get("name") or "tool")
+                        summary = _summarize_tool_input(block.get("input"))
+                        messages.append({
+                            "role": "tool_call",
+                            "content": f"[tool:{name}] {summary}"[:MAX_MESSAGE_CHARS],
+                        })
+                    elif btype == "tool_result":
+                        res = block.get("content")
+                        text = _content_to_text(res) if not isinstance(res, str) else res
+                        text = redact_secrets(str(text or "")).strip()
+                        if text:
+                            messages.append({"role": "tool_result",
+                                             "content": text[:MAX_MESSAGE_CHARS]})
+            else:
+                text = _content_to_text(content)
+                text = redact_secrets(str(text or "")).strip()
+                if text:
+                    messages.append({"role": role or "user",
+                                     "content": text[:MAX_MESSAGE_CHARS]})
+        return messages[-limit:]
+    except Exception as exc:
+        logger.debug("read_claude_transcript_full failed: %s", exc)
+        return []
+
+
 def normalize_messages(raw: Any) -> List[Dict[str, str]]:
     """Normalize OpenCode/Claude message payloads to ``{role, content}`` dicts."""
     messages: List[Dict[str, str]] = []
@@ -313,6 +400,82 @@ def _briefing_block(agent, user_id: str, profile: str, project: str) -> (str, in
 
 
 # ── storage ────────────────────────────────────────────────────────────────
+
+def _transcript_key(user_id: str, client: str, session_id: str) -> str:
+    """Stable, tenant/client-scoped key for session_transcripts rows."""
+    return stable_memory_key(user_id, f"{client}:{session_id}")
+
+
+def _capture_transcript(agent, *, client: str, user_id: str, profile: str,
+                        project: str, session_id: str,
+                        messages: List[Dict[str, Any]]) -> int:
+    """Persist a redacted full-transcript delta into session_transcripts.
+
+    v1.3.2 (Phase 0): context_memory continues to carry the short per-turn
+    pair for recall; the complete (redacted) transcript accumulates here so
+    tool actions / diffs / full context survive and can be searched by FTS.
+    Fail-open: any failure is logged and never blocks the hook response.
+    """
+    if not _safe_bool(_hook_cfg("capture_transcript", True), True):
+        return 0
+    if not messages:
+        return 0
+    try:
+        db = getattr(agent, "db", None)
+        if db is None or not getattr(db, "_conn", None):
+            return 0
+        max_msgs = int(_hook_cfg("transcript_max_messages", 200) or 200)
+        do_redact = _safe_bool(_hook_cfg("redact_secrets", True), True)
+        cleaned: List[Dict[str, str]] = []
+        for item in messages:
+            if not isinstance(item, dict):
+                continue
+            role = str(item.get("role") or "").strip().lower()
+            content = item.get("content")
+            if content is None:
+                content = ""
+            if isinstance(content, (dict, list)):
+                content = json.dumps(content, ensure_ascii=False)
+            content = str(content)
+            if not content.strip():
+                continue
+            if do_redact:
+                content = redact_secrets(content)
+            cleaned.append({"role": role or "user",
+                            "content": content[:MAX_MESSAGE_CHARS]})
+        if not cleaned:
+            return 0
+        tkey = _transcript_key(user_id, client, session_id)
+        existing = []
+        try:
+            row = db._conn.execute(
+                "SELECT messages FROM session_transcripts WHERE session_id=?",
+                (tkey,)).fetchone()
+            if row and row["messages"]:
+                parsed = json.loads(row["messages"])
+                if isinstance(parsed, list):
+                    existing = parsed
+        except Exception:
+            existing = []
+        seen = set()
+        merged: List[Dict[str, str]] = []
+        for m in list(existing) + cleaned:
+            if not isinstance(m, dict):
+                continue
+            fp = (str(m.get("role", "")), str(m.get("content", "")))
+            if fp in seen:
+                continue
+            seen.add(fp)
+            merged.append({"role": fp[0], "content": fp[1]})
+        merged = merged[-max_msgs:]
+        db.save_transcript(
+            tkey, user_id, merged, project=project, profile=profile,
+            origin_platform=client, origin_client=client)
+        return len(cleaned)
+    except Exception as exc:
+        logger.warning("hook transcript capture failed (%s): %s", client, exc)
+        return 0
+
 
 def _store_messages(agent, *, client: str, user_id: str, profile: str,
                     project: str, session_id: str,
@@ -418,6 +581,17 @@ def handle_claude_hook(agent, payload: Dict[str, Any]) -> Dict[str, Any]:
             agent, client="claude-code", user_id=user_id, profile=profile,
             project=project, session_id=session_id, messages=messages,
             extract_knowledge=False)
+        # v1.3.2 (Phase 0): capture the redacted full transcript increment
+        # (including tool_use/tool_result summaries).
+        try:
+            full_msgs = read_claude_transcript_full(transcript, limit=200)
+            if full_msgs:
+                _capture_transcript(
+                    agent, client="claude-code", user_id=user_id,
+                    profile=profile, project=project, session_id=session_id,
+                    messages=full_msgs)
+        except Exception:
+            logger.debug("claude transcript capture skipped", exc_info=True)
         return {}
 
     return {}
@@ -448,11 +622,22 @@ def handle_opencode_hook(agent, payload: Dict[str, Any]) -> Dict[str, Any]:
     if action == "store":
         turn = str(payload.get("turn") or "").strip()[:128]
         turn_key = f"opencode:{session_id}:{turn}" if turn else None
-        return _store_messages(
+        raw_messages = payload.get("messages") or []
+        result = _store_messages(
             agent, client="opencode", user_id=user_id, profile=profile,
             project=project, session_id=session_id,
-            messages=payload.get("messages") or [],
+            messages=raw_messages,
             turn_key=turn_key,
             extract_knowledge=_safe_bool(payload.get("extract_knowledge", False)))
+        # v1.3.2 (Phase 0): capture the redacted transcript increment too.
+        try:
+            if raw_messages:
+                _capture_transcript(
+                    agent, client="opencode", user_id=user_id,
+                    profile=profile, project=project, session_id=session_id,
+                    messages=normalize_messages(raw_messages))
+        except Exception:
+            logger.debug("opencode transcript capture skipped", exc_info=True)
+        return result
 
     return {"context": "", "count": 0, "error": f"unknown action: {action}"}

@@ -1,5 +1,36 @@
 # EchoMind Changelog
 
+## v1.3.2 — Phase 0: Stop-the-bleeding & Measurement Baseline (2026-12-19)
+
+Patch release. **No `user_version` migration** (stays v15); adds 5 auxiliary FTS5 virtual tables + trigram shadow indexes (idempotently created at startup; rollback via `retrieval.fts_all_tables` / `fts_trigram_enabled`). Tests **304 → 328 passed** (+24 new cases).
+
+### Core changes (P0-A ~ P0-I)
+
+| Item | Area | Change |
+|---|---|---|
+| P0-A | LLM retry & circuit breaker | `core/llm_client.py`: permanent 4xx (400/401/403/404/405/409/422) fail immediately without retry; 429/5xx honour `Retry-After` (seconds or HTTP-date) with jittered exponential backoff; circuit opens after `circuit_fail_threshold` consecutive failures (`circuit_cooldown_s`), resets on success; `reset_runtime_state()` added |
+| P0-B | Retrieval trace → reflection consumer | `sqlite_store.get_retrieval_traces_batch()`; `get_recent_episodic()` attaches compact traces per session; `_prepare_reflection_context()` injects trace summaries; `_process_reflection()` outputs `trace_used` / `retrieval_traces` and writes them into reflection meta |
+| P0-C | Honest gate + RL window observed scope | `_entry_hit_scores()` reads SQLite `knowledge_memory` first (strict `user_id` scope; only `access_count > 0` rows count as observed); gate no longer runs `held_out_paired_gate(items, items)` self-comparison — reports `shadow` / `insufficient` without discarding reflections; `_maybe_verify_improvement()` computes `observed` within the last-50 `hit_history` time window |
+| P0-D | Full-table FTS + CJK trigram | `sqlite_store` adds external-content FTS5 for `experience_fts` / `task_fts` / `research_fts` / `notes_fts` / `transcripts_fts` + matching `*_fts_trigram` (when SQLite supports it); new `search_experience_fts` / `search_task_fts` / `search_research_fts` / `search_notes_fts`; `search_transcripts` prefers FTS with LIKE fallback; `search_knowledge_fts` uses trigram for CJK (short <3-char queries fall back to LIKE); `retrieve_for_task` merges DB FTS with legacy candidates; `get_table_names()` excludes all `%_fts%` internal tables |
+| P0-E | Near-duplicate suppression v0 | New `core/retrieval/near_dup.py` (`simhash64` / `hamming_distance` / `collapse_near_duplicates`): within same `(user_id, project, profile)` scope clusters by SimHash Hamming distance + Jaccard, keeps chunk-0 / higher-coverage / higher-trust representative, records dropped ids in `near_dup_ids`; wired into `retrieve_for_task` before scoring (`retrieval.near_dup` configurable) |
+| P0-F | Write-path throughput hot spots | `knowledge_agent.add_document()` drops full `store.items()` scan (O(1) hash lookup, fallback only when `_content_index` empty); new `SqliteStore.save_knowledge_batch()` (one lock, one owner SELECT + executemany) used by `store()`; `evolution_agent.note_content()` incrementally updates known-term caches instead of invalidation; `evolution_agent.detect()` prefers DB FTS candidates |
+| P0-G | Cross-tenant isolation regressions | New regression tests for cross-tenant store/retrieve, `get_recent_episodic` traces, `_entry_hit_scores`, and hook transcript storage keys |
+| P0-H | Hook redaction & transcript capture | New `core/privacy.py` (`redact_secrets` / `redact_messages`); `adapters/hooks_api.py` gains `_capture_transcript()` persisting redacted full-transcript deltas in `session_transcripts` (keyed `stable_memory_key(user_id, f"{client}:{session_id}")`), plus `read_claude_transcript_full()` preserving `tool_use` / `tool_result` summaries; `hermes_provider.on_session_end` redacts before saving transcripts; new config `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
+| P0-I | Docs & version sync | 5 version files synced to `1.3.2`; updated `AGENTS.md`, `docs/API*.md`, `docs/INTEGRATIONS*.md`, `echomind_config.yaml`, `config.example.yaml`; old roadmap `doc/EchoMind演进规划-v1.3-v2.0.md` archived under `doc/archive/` |
+
+### New config keys
+
+- `llm.retry_attempts` (3), `llm.retry_base_sleep` (0.5), `llm.retry_max_sleep` (30.0), `llm.circuit_fail_threshold` (5), `llm.circuit_cooldown_s` (30.0)
+- `reflection.gate_mode` (`shadow`), `reflection.gate_enforce` (`false`), `reflection.min_confidence` (0.65)
+- `retrieval.near_dup.enabled` (`true`), `retrieval.near_dup.similarity_threshold` (0.90), `retrieval.fts_all_tables` (`true`), `retrieval.fts_trigram_enabled` (`true`)
+- `hooks.capture_transcript` (`true`), `hooks.redact_secrets` (`true`), `hooks.transcript_max_messages` (200)
+
+### Measured & regressions
+
+- Full suite: **328 passed** (304 baseline + 24 new in `tests/test_v132.py`); `TestKnowledgeFtsUpdateTrigger` adapted for dual-index trigger count (17 vs single-index 9).
+- Throughput check (temp DB, 80 long docs ~10 chunks each, no LLM): first-half avg 13.2ms → second-half avg 18.2ms, **ratio 1.38×** (was ~11× decay).
+- Backward compatible: `retrieval.engine=legacy` / `fts_all_tables=false` / `near_dup.enabled=false` / `hooks.capture_transcript=false` independently rollback-able; `PRAGMA user_version` stays 15.
+
 ## v1.3.1 — Reflection Gate Fix, Offline Replay & RL Observability (2026-12-11)
 
 Patch release. No schema migration. **294 → 304 tests**.
@@ -90,7 +121,7 @@ noise. Closing this gap needs near-duplicate suppression, which is v1.4 work.
 ### Known gaps (accepted, tracked for v1.3.1)
 
 - **Near-duplicate precision**: Core9 `near-duplicate false-top1` rises 0.5984 → **0.8197** (lower is better). Accepted with the recall gain above rather than silently omitted: disabling FTS recovers 0.5861 but costs nDCG@10 0.9745 → 0.8744 on the same set. Proper fix (near-duplicate suppression in candidate generation) is v1.4.
-- **Abstention**: Core9 `abstention_failure_rate` is **1.0000** in both v1.2.22 and v1.3.0 — the system never returns an empty result set. The product already computes `evidence.sufficiency` and `abstain_recommended`, but `/api/memory/retrieve` nests them and the benchmark's abstention counter does not read that field, so abstention has never been measured end-to-end. Wiring it up is v1.3.1 work.
+- **Abstention**: measured for the first time in v1.3.1 (see below). Before that the harness scored abstention as "did the result list come back empty?", which no version of the product does, so `abstention_failure_rate` was pinned at **1.0000** across v1.2.22 and v1.3.0 and carried no information. Now that `evidence.abstain_recommended` is read, the signal separates sharply by dataset: FEVER+VITAMINC abstains on **8/55** impossible questions (0.1455) while SQuAD2 abstains on **0/68** — the latter is a real capability gap, not a measurement gap.
 - **Chunked-ingestion throughput**: with build-time truncation disabled (`clip_chars=100000`), LongMemEval items split into **~9.5 chunks each** (2,250 parents → 21,400 rows, avg 1,097 chars/chunk, 215 MB DB) and ingest throughput decayed roughly 11× from the first half to the second. Core9 does not hit this because its LongMemEval input is still built at 2k (one chunk per item). Needs profiling before long-document deployments are recommended.
 - **OverAnswer**: target is ≤0.20; v1.3.0 product-evidence value is **0.2778** (SQuAD2 bench verifier 0.2121). Release decision: accepted as an explicit known gap, not silently waived. Answer-shape/stronger verifier is v1.3.1 work.
 - **Full-LME**: the Core9 LongMemEval input is still built at 2k; a 10-query full-content subset shows R@10 **0.8 vs 0.4** for v1.2.22, but a full LongMemEval run did not complete in the available window.
