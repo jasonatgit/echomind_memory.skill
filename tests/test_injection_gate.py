@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import yaml
 
 from core.config_manager import FALLBACK_CONFIG
+from core.evidence import compute_evidence
 from core.injection_gate import decide_injection
 
 
@@ -131,7 +132,7 @@ def test_fallback_config_defaults_to_shadow_gate():
     gate = FALLBACK_CONFIG["retrieval"]["injection_gate"]
     assert gate["mode"] == "shadow"
     assert "no_match" in gate["skip_reasons"]
-    assert gate["gate_sources"] == ["knowledge", "experience", "research"]
+    assert gate["gate_sources"] == ["knowledge", "experience", "research", "notes"]
 
 
 def test_sample_configs_expose_injection_gate():
@@ -140,6 +141,25 @@ def test_sample_configs_expose_injection_gate():
         gate = data["retrieval"]["injection_gate"]
         assert gate["mode"] == "shadow"
         assert "low_coverage" in gate["skip_reasons"]
+        assert "notes" in gate["gate_sources"]
+
+
+def test_notes_source_is_evidence_eligible_and_gated():
+    note = SimpleNamespace(
+        source="notes", content="RAG cache invalidation uses a generation counter",
+        importance=0.8, metadata={"id": "n1"})
+    ev = compute_evidence("How does the RAG cache invalidate?", [note], threshold=0.3)
+    assert ev["sufficiency"] > 0.0
+    assert ev["abstain_recommended"] is False
+    out = decide_injection(
+        _result([note], ev), config={"mode": "enforce"})
+    assert out.action == "inject"
+    assert out.inject_records == [note]
+
+    low = _result([note], _ev(True, "low_coverage"))
+    out2 = decide_injection(low, config={"mode": "enforce"})
+    assert out2.action == "skip"
+    assert out2.would_skip is True
 
 
 # ── v1.3.2 follow-up fixes (gate audit H-1 ~ M-8) ──────────────────────────

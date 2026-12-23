@@ -155,7 +155,8 @@ EchoMind 记忆系统专门针对*科研方向*的记忆进行了优化，对查
 
 | 版本 | 核心要点 |
 |:--------|:-----------|
-| v1.3.2 | *Phase 0（止血与度量补齐）：LLM 重试策略（永久 4xx 不重试、尊重 `Retry-After`、熔断）；检索 trace → 反思消费；反思 gate 诚实化（DB 作用域命中分、shadow 结论替代自比较）；全表 FTS5 + CJK trigram（experience/task/research/notes/transcripts）；近重复候选抑制 v0；写路径吞吐修复（O(1) 哈希去重、`save_knowledge_batch`、进化缓存增量更新；11× → 1.38×）；跨租户回归；Hook 敏感信息脱敏与完整 transcript 捕获（`core/privacy.py`）。审计复核修复与回归测试（共 374 项）。* |
+| v1.3.3 | *注入门控收尾：`notes` 纳入 evidence/gate、reflection enforce 返回实际接受的知识并把阻断项放入 gate 审计、LLM `${VAR}` API Key 初始化修复、新增反思引擎契约部署预检；包含 v1.3.2 后续审计修复；测试 328 → 377。* |
+| v1.3.2 | *Phase 0（止血与度量补齐）：LLM 重试策略（永久 4xx 不重试、尊重 `Retry-After`、熔断）；检索 trace → 反思消费；反思 gate 诚实化（DB 作用域命中分、shadow 结论替代自比较）；全表 FTS5 + CJK trigram（experience/task/research/notes/transcripts）；近重复候选抑制 v0；写路径吞吐修复（O(1) 哈希去重、`save_knowledge_batch`、进化缓存增量更新；11× → 1.38×）；跨租户回归；Hook 敏感信息脱敏与完整 transcript 捕获（`core/privacy.py`）。测试 304 → 328。* |
 | v1.3.1 | *反射闸门修复（提前 return 丢弃反射）、RL 离线重放（`replay`/`compare_replays`）、`/metrics` RL 可观测性；文档补充 Core9 表与已接受 known gap。* |
 | v1.3.0 | *读路径、分块与证据：FTS5/BM25 DB 侧知识检索（作用域过滤 + legacy 回退）；parent/chunk 存储与旧数据去重；HTTP/MCP/Hermes 证据充分性/弃答信号；生命周期移出热路径（BEIR p95 ~77ms、生产 venv startup ~1.9s，目标 <2.5s）；/ready、/metrics、request-id、reindex --rechunk。Known gap：OverAnswer 0.2778（verifier 0.2121）vs 已接受 0.20。* |
 | v1.2.22 | *可配置镜像/加载/内容上限（20k/20k/4k）、控制标签注入加固、delete-user 确认、B1/B2 回归覆盖。* |

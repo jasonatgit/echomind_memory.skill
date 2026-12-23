@@ -367,17 +367,25 @@ def _process_reflection(
     output["retrieval_traces"] = _record_traces[:8]
     # Enforce mode blocks only the gate-governed knowledge writes
     # (new_knowledge / procedural_rules) when a real paired verdict rejected
-    # them; insights, preferences, RL decay and the reflection record are
-    # still consumed/observed.
-    consume_output = output
+    # them. The returned output reflects what was accepted; blocked model
+    # output stays available under gate.blocked_items for audit.
+    result = output
     gate_verdict = output.get("gate") if isinstance(output.get("gate"), dict) else {}
     if (gate_mode == "enforce" and gate_enforce
             and gate_verdict.get("enforced")
             and not gate_verdict.get("accept")):
-        consume_output = dict(output)
-        consume_output["new_knowledge"] = []
-        consume_output["procedural_rules"] = []
+        result = dict(output)
+        blocked_items = {
+            "new_knowledge": list(output.get("new_knowledge") or []),
+            "procedural_rules": list(output.get("procedural_rules") or []),
+        }
+        result["new_knowledge"] = []
+        result["procedural_rules"] = []
         gate_verdict["blocked_knowledge"] = True
+        gate_verdict["blocked_items"] = blocked_items
+        result["gate"] = gate_verdict
+        output = result
+    consume_output = result
     if memory_agent is not None:
         knowledge_agent = getattr(memory_agent, "knowledge_agent", None)
         if knowledge_agent is not None:

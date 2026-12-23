@@ -315,6 +315,10 @@ def test_reflection_gate_enforce_blocks_knowledge_but_keeps_rest():
     gate = out["gate"]
     assert gate["enforced"] is True and gate["accept"] is False
     assert gate["blocked_knowledge"] is True
+    assert out["new_knowledge"] == []
+    assert out["procedural_rules"] == []
+    assert gate["blocked_items"]["new_knowledge"] == ["fact"]
+    assert gate["blocked_items"]["procedural_rules"] == ["rule"]
     # Gate-governed knowledge writes are blocked; insight/preferences survive.
     assert agent.knowledge_agent.added == ["insight"]
     assert agent.persisted == ["insight"]
@@ -324,6 +328,9 @@ def test_reflection_gate_enforce_blocks_knowledge_but_keeps_rest():
     meta = store.saved[0]["meta"]
     assert meta["trace_used"] is True
     assert meta["gate"]["enforced"] is True
+    assert meta["gate"]["blocked_items"]["new_knowledge"] == ["fact"]
+    assert store.saved[0]["reflection"]["new_knowledge"] == []
+    assert store.saved[0]["reflection"]["procedural_rules"] == []
     assert out["retrieval_traces"][0]["session_id"] == "s1"
 
 

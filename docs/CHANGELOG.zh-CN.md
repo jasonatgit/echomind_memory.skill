@@ -1,5 +1,22 @@
 # EchoMind 更新日志
 
+## v1.3.3 — 注入门控收尾、notes 证据与 LLM Key 初始化 (2026-12-23)
+
+补丁版本。无 schema 迁移（`user_version` 保持 15）。测试 **328 → 377 passed**。
+
+### 修复
+
+| 领域 | 改动 |
+|------|------|
+| **notes 证据与门控** | `notes` 加入 `core.evidence._EVIDENCE_SOURCES`、`injection_gate.VALID_GATE_SOURCES` 与默认 `gate_sources`。research notes 现在参与 evidence 充分性计算，也可像 knowledge/experience/research 一样被门控。 |
+| **reflection enforce 输出** | reflection admission gate 在 enforce 拒绝知识时，返回与持久化的 `new_knowledge` / `procedural_rules` 清空；原始模型输出保留在 `gate.blocked_items` 供审计。HTTP reflection 计数与实际接受内容一致。 |
+| **LLM 环境变量 API Key** | `LLMClient._resolve_api_key` 改用共享配置 helper 展开 `${VAR}`，不再使用无捕获组的本地正则。缺失变量解析为 `""` 且不抛 `IndexError`；未解析引用会记录 warning。 |
+| **反思引擎部署预检** | 新增 `scripts/check_reflection_engine.py`。安装编译型反思引擎时校验 `_REFLECTION_ENGINE_FEATURES`（`trace_context`、`reflection_gate`、`reflection_meta`），缺少标记直接预检失败，避免静默回退。 |
+| **包含 v1.3.2 后续审计修复** | 下方列出的 v1.3.2 follow-up audit fixes（反思契约、辅助表 FTS 作用域、Hook 脱敏、写路径、RL/LLM/near-dup 修复）随本版本发布。 |
+| **测试** | **377 passed**。 |
+
+---
+
 ## v1.3.2 — Phase 0：止血与度量补齐 (2026-12-19)
 
 补丁版本。**无 `user_version` 迁移**（保持 v15）；新增 5 张辅助 FTS5 虚拟表 + trigram 影子索引（由启动幂等构建，可通过 `retrieval.fts_all_tables` / `fts_trigram_enabled` 回退）。测试 **304 → 328 passed**（+24 新增用例）。
@@ -18,7 +35,7 @@
 | P0-H | Hook 脱敏与 transcript 捕获 | 新增 `core/privacy.py`（`redact_secrets` / `redact_messages`）；`adapters/hooks_api.py` 新增 `_capture_transcript()` 将脱敏后的完整 transcript 增量写入 `session_transcripts`（按 `stable_memory_key(user_id, f"{client}:{session_id}")` 隔离），Claude Code 新增 `read_claude_transcript_full()` 保留 `tool_use` / `tool_result` 摘要；`hermes_provider.on_session_end` 保存 transcript 前应用脱敏；新增配置 `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
 | P0-I | 文档与版本同步 | 5 处版本号同步至 `1.3.2`；更新 `AGENTS.md`、`docs/API*.md`、`docs/INTEGRATIONS*.md`、`echomind_config.yaml`、`config.example.yaml`；旧规划 `doc/EchoMind演进规划-v1.3-v2.0.md` 归档至 `doc/archive/` |
 
-### v1.3.2 复核修复（2026-12-23）
+### v1.3.2 复核修复（包含于 v1.3.3，2026-12-23）
 
 v1.3.2 二次核验发现并修复以下契约/隔离缺口（均有回归测试；无 schema 迁移，`user_version` 保持 15）：
 

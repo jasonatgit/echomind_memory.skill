@@ -21,7 +21,7 @@ _STOP = {
     "should", "may", "might", "will", "just", "current", "currently",
 }
 
-_EVIDENCE_SOURCES = {"knowledge", "experience", "research"}
+_EVIDENCE_SOURCES = {"knowledge", "experience", "research", "notes"}
 
 
 def _coverage_units(text: str) -> set[str]:

@@ -24,11 +24,11 @@ from typing import Any
 logger = logging.getLogger("InjectionGate")
 
 DEFAULT_SKIP_REASONS = ("no_match", "low_coverage", "stale_conflict")
-DEFAULT_GATE_SOURCES = ("knowledge", "experience", "research")
+DEFAULT_GATE_SOURCES = ("knowledge", "experience", "research", "notes")
 VALID_MODES = ("off", "shadow", "enforce")
 VALID_SKIP_REASONS = {"no_match", "low_coverage", "stale_conflict"}
 VALID_GATE_SOURCES = {
-    "knowledge", "experience", "research", "user", "context",
+    "knowledge", "experience", "research", "notes", "user", "context",
     "task_progress", "task_history",
 }
 

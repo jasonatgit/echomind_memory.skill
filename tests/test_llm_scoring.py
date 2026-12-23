@@ -1,6 +1,6 @@
 """Batch semantic scoring parsing regressions."""
 
-from core.llm_client import LLMClient
+from core.llm_client import LLMClient, new_llm_client
 
 
 def _client(monkeypatch, reply):
@@ -40,3 +40,25 @@ def test_batch_score_mismatch_falls_back_per_item(monkeypatch):
     # The first call is the batch; the next three are per-item fallbacks.
     assert client._batch_score_inner("query", _items()) == [0.7, 0.3, 0.9]
     assert len(calls) == 4
+
+
+def test_resolve_api_key_expands_env_reference(monkeypatch):
+    monkeypatch.setenv("ECHOMIND_TEST_LLM_KEY", "secret-value")
+    assert LLMClient._resolve_api_key(
+        {"api_key": "${ECHOMIND_TEST_LLM_KEY}"}) == "secret-value"
+    assert LLMClient._resolve_api_key({"api_key": "literal"}) == "literal"
+    assert LLMClient._resolve_api_key({"api_key": None}) == ""
+
+
+def test_resolve_api_key_missing_env_reference_does_not_raise(monkeypatch):
+    monkeypatch.delenv("ECHOMIND_TEST_MISSING_KEY", raising=False)
+    assert LLMClient._resolve_api_key(
+        {"api_key": "${ECHOMIND_TEST_MISSING_KEY}"}) == ""
+    client = new_llm_client({
+        "provider": "openai_compatible",
+        "endpoint": "http://llm.example/v1",
+        "api_key": "${ECHOMIND_TEST_MISSING_KEY}",
+        "model": "m",
+    })
+    assert client is not None
+    assert client._api_key == ""

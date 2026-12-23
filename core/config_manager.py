@@ -163,7 +163,7 @@ FALLBACK_CONFIG = {
         "injection_gate": {
             "mode": "shadow",
             "skip_reasons": ["no_match", "low_coverage", "stale_conflict"],
-            "gate_sources": ["knowledge", "experience", "research"],
+            "gate_sources": ["knowledge", "experience", "research", "notes"],
         },
         "research_top_k": 5,
         "context_limit": 2,

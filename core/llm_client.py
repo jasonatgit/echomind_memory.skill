@@ -96,17 +96,18 @@ class LLMClient:
 
     @staticmethod
     def _resolve_api_key(config: dict) -> str:
-        import re as _re
         key = config.get("api_key", "")
         # v1.2.20: a YAML `api_key:` (null) used to raise TypeError inside
         # re.match; _get_llm_client swallowed it and disabled the LLM forever.
         if not isinstance(key, str):
             return ""
         key = key.strip()
-        _ENV_VAR_PATTERN = _re.compile(r'^\$\{[A-Za-z_][A-Za-z0-9_]*\}$')
-        m = _ENV_VAR_PATTERN.match(key)
-        if m:
-            return os.environ.get(m.group(1), "")
+        from .config_manager import expand_env_value, is_env_reference
+        if is_env_reference(key):
+            value = expand_env_value(key, "")
+            if not value:
+                logger.warning("LLM api_key references %s but it is empty", key)
+            return str(value or "")
         return key
 
     @staticmethod

@@ -1,5 +1,22 @@
 # EchoMind Changelog
 
+## v1.3.3 — Injection Gate Follow-ups, Notes Evidence & LLM Key Init (2026-12-23)
+
+Patch release. No schema migration (`user_version` stays 15). Tests **328 → 377 passed**.
+
+### Fixes
+
+| Area | Change |
+|------|--------|
+| **Notes evidence and gate** | `notes` is now included in `core.evidence._EVIDENCE_SOURCES`, `injection_gate.VALID_GATE_SOURCES`, and the default `gate_sources` list. Research notes now participate in evidence sufficiency and can be gated like knowledge/experience/research. |
+| **Reflection enforce output** | When the reflection admission gate rejects knowledge in enforce mode, blocked `new_knowledge` / `procedural_rules` are removed from returned and persisted reflection fields, while original model output stays available under `gate.blocked_items` for audit. HTTP reflection counts now match accepted content. |
+| **LLM env-backed API key** | `LLMClient._resolve_api_key` now expands `${VAR}` through the shared config helper instead of a local regex without a capture group. A missing variable resolves to `""` without `IndexError`; an unresolved reference logs a warning. |
+| **Reflection engine deployment preflight** | Added `scripts/check_reflection_engine.py`. When a compiled reflection engine is installed, it verifies `_REFLECTION_ENGINE_FEATURES` (`trace_context`, `reflection_gate`, `reflection_meta`) and fails the preflight instead of silently falling back. |
+| **Included from v1.3.2 follow-up commits** | The v1.3.2 follow-up audit fixes listed below (reflection contract, aux FTS scope, hook redaction, write path, RL/LLM/near-dup fixes) ship in this release. |
+| **Tests** | **377 passed**. |
+
+---
+
 ## v1.3.2 — Phase 0: Stop-the-bleeding & Measurement Baseline (2026-12-19)
 
 Patch release. **No `user_version` migration** (stays v15); adds 5 auxiliary FTS5 virtual tables + trigram shadow indexes (idempotently created at startup; rollback via `retrieval.fts_all_tables` / `fts_trigram_enabled`). Tests **304 → 328 passed** (+24 new cases).
@@ -18,7 +35,7 @@ Patch release. **No `user_version` migration** (stays v15); adds 5 auxiliary FTS
 | P0-H | Hook redaction & transcript capture | New `core/privacy.py` (`redact_secrets` / `redact_messages`); `adapters/hooks_api.py` gains `_capture_transcript()` persisting redacted full-transcript deltas in `session_transcripts` (keyed `stable_memory_key(user_id, f"{client}:{session_id}")`), plus `read_claude_transcript_full()` preserving `tool_use` / `tool_result` summaries; `hermes_provider.on_session_end` redacts before saving transcripts; new config `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
 | P0-I | Docs & version sync | 5 version files synced to `1.3.2`; updated `AGENTS.md`, `docs/API*.md`, `docs/INTEGRATIONS*.md`, `echomind_config.yaml`, `config.example.yaml`; old roadmap `doc/EchoMind演进规划-v1.3-v2.0.md` archived under `doc/archive/` |
 
-### v1.3.2 follow-up audit fixes (2026-12-23)
+### v1.3.2 follow-up audit fixes (included in v1.3.3, 2026-12-23)
 
 Second-pass verification of v1.3.2 found and fixed the following contract/isolation gaps (all regression-tested; no schema migration, `user_version` stays 15):
 
