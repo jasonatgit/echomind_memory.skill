@@ -18,6 +18,20 @@ Patch release. **No `user_version` migration** (stays v15); adds 5 auxiliary FTS
 | P0-H | Hook redaction & transcript capture | New `core/privacy.py` (`redact_secrets` / `redact_messages`); `adapters/hooks_api.py` gains `_capture_transcript()` persisting redacted full-transcript deltas in `session_transcripts` (keyed `stable_memory_key(user_id, f"{client}:{session_id}")`), plus `read_claude_transcript_full()` preserving `tool_use` / `tool_result` summaries; `hermes_provider.on_session_end` redacts before saving transcripts; new config `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
 | P0-I | Docs & version sync | 5 version files synced to `1.3.2`; updated `AGENTS.md`, `docs/API*.md`, `docs/INTEGRATIONS*.md`, `echomind_config.yaml`, `config.example.yaml`; old roadmap `doc/EchoMind演进规划-v1.3-v2.0.md` archived under `doc/archive/` |
 
+### v1.3.2 follow-up audit fixes (2026-12-23)
+
+Second-pass verification of v1.3.2 found and fixed the following contract/isolation gaps (all regression-tested; no schema migration, `user_version` stays 15):
+
+| Area | Fix |
+|------|-----|
+| **Reflection engine contract (V132-H-1)** | Reflection engine selection now requires explicit contract markers (`trace_context`, `reflection_gate`, `reflection_meta`); an older engine artifact without them falls back to the built-in engine so trace→prompt, gate verdict, and reflection meta are never silently dropped. |
+| **Reflection gate & output fields (V132-H-4)** | `ReflectionOutput` gains `gate`, `trace_used`, `retrieval_traces` (survives coercion/API); `enforce` now blocks only gate-governed knowledge writes when a real paired verdict rejects them (insights/preferences still consumed), `get_gate_paired_samples()` is an explicit store interface returning `None` until real before/after evidence exists, and reflection `meta` persists `gate`. |
+| **Aux FTS tenant scope (V132-H-2/H-8/M-4)** | Auxiliary table FTS (`experience/task/research/notes/transcripts`) is strictly `user_id=` scoped (no `'default'` sharing) with exact project/profile matching; transcripts merge FTS with LIKE supplements when FTS is incomplete and keep strict project filtering; task/research/notes FTS expose `origin_platform`/`origin_client`. |
+| **Task-history dedup & notes retrieval (V132-H-3/M-3)** | `task_history` merge deduplicates by raw `task_id` (no FTS+legacy duplicate injection); research notes are retrieved and scored (`notes` source) when `requires_research` is set. |
+| **Hook redaction & capture (V132-H-5/H-6/M-7)** | Redaction covers JSON/escaped JSON keys, `Authorization: Basic`, escaped quotes, and text blocks while preserving non-secret identifiers (`max_tokens`, `token_count`, `tokenizer`, `input_tokens`, `token_limit`); `_store_messages` / Hermes memory writes redact before persisting; transcript merge preserves legitimate repeated short messages; hook config reads per-agent `agent.cfg`. |
+| **Write path (V132-H-7)** | `save_knowledge_batch` rejects intra-batch duplicate ids across owners and returns the true written-row count (same-owner duplicates collapse, last wins). |
+| **RL / LLM / near-dup (V132-M-1/M-2/M-6)** | `_maybe_verify_improvement` observed count is bounded to the hit-history window (`>= oldest AND <= newest`) and the regression test asserts the observed count; `near_dup._tokens` excludes stopwords; `LLMClient` honors explicit `0` numeric config values and resets to half-open after the circuit cooldown. |
+
 ### New config keys
 
 - `llm.retry_attempts` (3), `llm.retry_base_sleep` (0.5), `llm.retry_max_sleep` (30.0), `llm.circuit_fail_threshold` (5), `llm.circuit_cooldown_s` (30.0)

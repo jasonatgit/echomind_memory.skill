@@ -286,13 +286,25 @@ def test_verify_improvement_observed_window_scoped(memory_agent):
         "('u-w', 1, 't', '2026-12-10 00:00:00'), ('u-w', 1, 't', '2026-12-10 00:01:00')")
     db._conn.execute(
         "INSERT INTO knowledge_memory (id, domain, content, user_id, access_count, last_access_at, project, profile) "
-        "VALUES ('old-hit','general','a','u-w',5,'2026-01-01 00:00:00','p','default')")
+        "VALUES "
+        "('old-hit','general','a','u-w',5,'2026-01-01 00:00:00','p','default'),"
+        "('future-hit','general','b','u-w',5,'2027-01-01 00:00:00','p','default'),"
+        "('in-window-hit','general','c','u-w',5,'2026-12-10 00:00:30','p','default')")
     db._conn.commit()
-    memory_agent._maybe_verify_improvement("u-w")
-    # Old hit outside the hit_history window must not count as observed.
-    verdict = memory_agent.rl_optimizer.verify_improvement(
-        [True, True], [False, False], observed_count=0)
-    assert verdict["status"] == "insufficient"
+    seen = {}
+    orig = memory_agent.rl_optimizer.verify_improvement
+
+    def _spy(hits_bool, baseline_bool, min_tasks=None, observed_count=None):
+        seen["observed"] = observed_count
+        return {"status": "insufficient", "n": len(hits_bool)}
+
+    memory_agent.rl_optimizer.verify_improvement = _spy
+    try:
+        memory_agent._maybe_verify_improvement("u-w")
+    finally:
+        memory_agent.rl_optimizer.verify_improvement = orig
+    # Only the in-window row counts; old and future rows are outside bounds.
+    assert seen.get("observed") == 1
 
 
 # ═══════════════════════════════════════════════════════════════════════

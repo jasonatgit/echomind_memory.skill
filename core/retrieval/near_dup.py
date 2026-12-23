@@ -38,7 +38,7 @@ _STOP = {
 def _tokens(text: str) -> List[str]:
     raw = str(text or "").lower()
     toks = [t for t in re.findall(r"[a-z0-9_]+|[\u4e00-\u9fff]", raw)
-            if t not in _STOP or len(t) > 1]
+            if t not in _STOP]
     return toks
 
 

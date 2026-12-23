@@ -26,6 +26,11 @@ logger = logging.getLogger("InjectionGate")
 DEFAULT_SKIP_REASONS = ("no_match", "low_coverage", "stale_conflict")
 DEFAULT_GATE_SOURCES = ("knowledge", "experience", "research")
 VALID_MODES = ("off", "shadow", "enforce")
+VALID_SKIP_REASONS = {"no_match", "low_coverage", "stale_conflict"}
+VALID_GATE_SOURCES = {
+    "knowledge", "experience", "research", "user", "context",
+    "task_progress", "task_history",
+}
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,15 @@ class InjectionGateDecision:
 
 
 def _normalize_mode(value: Any) -> str:
+    # YAML 1.1 parses unquoted off/no as boolean False (and on/yes as True).
+    # Treat False as explicit "off" so a rollback written as ``mode: off``
+    # actually disables the gate instead of silently falling back to shadow.
+    if value is False:
+        return "off"
+    if value is True:
+        logger.warning("injection_gate: boolean mode %r treated as invalid; "
+                       "falling back to shadow", value)
+        return "shadow"
     mode = str(value or "shadow").strip().lower()
     if mode in VALID_MODES:
         return mode
@@ -48,7 +62,8 @@ def _normalize_mode(value: Any) -> str:
     return "shadow"
 
 
-def _normalize_values(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
+def _normalize_values(value: Any, default: tuple[str, ...],
+                      valid: set[str] | None = None) -> tuple[str, ...]:
     if value is None:
         return default
     if isinstance(value, str):
@@ -58,7 +73,12 @@ def _normalize_values(value: Any, default: tuple[str, ...]) -> tuple[str, ...]:
     out = []
     for item in value:
         text = str(item or "").strip().lower()
-        if text and text not in out:
+        if not text:
+            continue
+        if valid is not None and text not in valid:
+            logger.warning("injection_gate: ignoring invalid value %r", item)
+            continue
+        if text not in out:
             out.append(text)
     return tuple(out) if out else default
 
@@ -69,14 +89,25 @@ def _source(record: Any) -> str:
     return str(getattr(record, "source", "") or "").casefold()
 
 
-def decide_injection(result: Any, *, config: dict | None = None) -> InjectionGateDecision:
-    """Return the effective injection action for one retrieval result."""
+def decide_injection(result: Any, *, config: dict | None = None,
+                     mode: str | None = None,
+                     skip_reasons: tuple[str, ...] | None = None,
+                     gate_sources: tuple[str, ...] | None = None) -> InjectionGateDecision:
+    """Return the effective injection action for one retrieval result.
+
+    ``config`` is the preferred form (dict from
+    ``retrieval.injection_gate``); explicit keyword arguments override it for
+    direct callers.
+    """
     cfg = config if isinstance(config, dict) else {}
-    mode = _normalize_mode(cfg.get("mode", "shadow"))
-    skip_reasons = set(_normalize_values(
-        cfg.get("skip_reasons"), DEFAULT_SKIP_REASONS))
-    gate_sources = set(_normalize_values(
-        cfg.get("gate_sources"), DEFAULT_GATE_SOURCES))
+    raw_mode = mode if mode is not None else cfg.get("mode", "shadow")
+    mode_norm = _normalize_mode(raw_mode)
+    raw_skip = skip_reasons if skip_reasons is not None else cfg.get("skip_reasons")
+    raw_sources = gate_sources if gate_sources is not None else cfg.get("gate_sources")
+    skip_set = set(_normalize_values(raw_skip, DEFAULT_SKIP_REASONS,
+                                     VALID_SKIP_REASONS))
+    gate_sources_set = set(_normalize_values(raw_sources, DEFAULT_GATE_SOURCES,
+                                             VALID_GATE_SOURCES))
 
     if not isinstance(result, dict):
         result = {}
@@ -90,19 +121,19 @@ def decide_injection(result: Any, *, config: dict | None = None) -> InjectionGat
         # Preserve legacy behavior in off/shadow (Hermes may still surface
         # evidence diagnostics); enforce is the only mode that actively skips.
         return InjectionGateDecision(
-            mode=mode, action="skip" if mode == "enforce" else "inject",
+            mode=mode_norm, action="skip" if mode_norm == "enforce" else "inject",
             reason="no_candidates", would_skip=False, inject_records=[],
             candidate_count=0, would_keep_count=0, evidence=evidence)
 
-    if mode == "off":
+    if mode_norm == "off":
         return InjectionGateDecision(
-            mode=mode, action="inject", reason="gate_off", would_skip=False,
+            mode=mode_norm, action="inject", reason="gate_off", would_skip=False,
             inject_records=records, candidate_count=candidate_count,
             would_keep_count=candidate_count, evidence=evidence)
 
     if not evidence:
         return InjectionGateDecision(
-            mode=mode, action="inject", reason="evidence_unavailable",
+            mode=mode_norm, action="inject", reason="evidence_unavailable",
             would_skip=False, inject_records=records,
             candidate_count=candidate_count,
             would_keep_count=candidate_count, evidence=evidence)
@@ -110,32 +141,38 @@ def decide_injection(result: Any, *, config: dict | None = None) -> InjectionGat
     abstain = bool(evidence.get("abstain_recommended", False))
     reason = str(evidence.get("reason") or
                  ("low_coverage" if abstain else "strong"))
-    would_skip = abstain and reason.casefold() in skip_reasons
+    gated_records = [r for r in records if _source(r) in gate_sources_set]
+    # stale_conflict is a conflict/expiry risk independent of coverage
+    # sufficiency; other reasons trigger only when the evidence signal
+    # recommends abstaining.
+    reason_gated = (abstain or reason.casefold() == "stale_conflict")
+    would_skip = (reason_gated and reason.casefold() in skip_set
+                  and bool(gated_records))
 
     if would_skip:
-        pass_through = [r for r in records if _source(r) not in gate_sources]
+        pass_through = [r for r in records if _source(r) not in gate_sources_set]
     else:
         pass_through = records
 
-    if mode == "shadow":
+    if mode_norm == "shadow":
         return InjectionGateDecision(
-            mode=mode, action="inject", reason=reason, would_skip=would_skip,
+            mode=mode_norm, action="inject", reason=reason, would_skip=would_skip,
             inject_records=records, candidate_count=candidate_count,
             would_keep_count=len(pass_through), evidence=evidence)
 
     # enforce
     if not would_skip:
         return InjectionGateDecision(
-            mode=mode, action="inject", reason=reason, would_skip=False,
+            mode=mode_norm, action="inject", reason=reason, would_skip=False,
             inject_records=records, candidate_count=candidate_count,
             would_keep_count=candidate_count, evidence=evidence)
     if pass_through:
         return InjectionGateDecision(
-            mode=mode, action="inject", reason=reason, would_skip=True,
+            mode=mode_norm, action="inject", reason=reason, would_skip=True,
             inject_records=pass_through, candidate_count=candidate_count,
             would_keep_count=len(pass_through), evidence=evidence)
     return InjectionGateDecision(
-        mode=mode, action="skip", reason=reason, would_skip=True,
+        mode=mode_norm, action="skip", reason=reason, would_skip=True,
         inject_records=[], candidate_count=candidate_count,
         would_keep_count=0, evidence=evidence)
 
@@ -150,9 +187,9 @@ def log_injection_gate(decision: InjectionGateDecision, *, client: str) -> None:
     except (TypeError, ValueError):
         suff = "0.0000"
     logger.info(
-        "injection_gate event=decision client=%s mode=%s action=%s "
-        "would_skip=%s reason=%s candidates=%d inject_count=%d "
-        "would_keep_count=%d sufficiency=%s",
+        "event=injection_gate client=%s mode=%s action=%s would_skip=%s "
+        "reason=%s candidate_count=%d inject_count=%d would_keep_count=%d "
+        "sufficiency=%s",
         client, decision.mode, decision.action, decision.would_skip,
         decision.reason, decision.candidate_count, len(decision.inject_records),
         decision.would_keep_count, suff)

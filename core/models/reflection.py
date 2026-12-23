@@ -44,6 +44,21 @@ class ReflectionOutput(BaseModel):
         description="Failure kind: knowledge_gap|invocation_miss|none",
     )
     confidence: float = Field(0.7, ge=0, le=1)
+    # v1.3.2 (Phase 0): retrieval-trace consumption + gate observability.
+    # Defaults keep older/native outputs valid; consumers can inspect what
+    # traces informed the reflection and what admission gate decided.
+    trace_used: bool = Field(
+        default=False,
+        description="Whether persisted retrieval traces informed this reflection",
+    )
+    retrieval_traces: List[dict] = Field(
+        default_factory=list,
+        description="Compact retrieval traces attached to the reflected records",
+    )
+    gate: dict = Field(
+        default_factory=dict,
+        description="Admission gate verdict/observability payload",
+    )
 
 
 class ReflectionRecord(BaseModel):

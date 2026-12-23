@@ -173,7 +173,7 @@
 配置 `server.api_key` 或 `ECHOMIND_API_KEY` 时，两个 Hook 端点都要求 `X-API-Key`。
 非对象 JSON 请求体同样被接受，并返回相同的空 fail-open 响应。
 
-> **v1.3.2（Phase 0）：** 两个 Hook 在原有每轮 `context_memory` 之外，还将脱敏后的完整 transcript 增量写入 `session_transcripts`（key=`stable_memory_key(user_id, f"{client}:{session_id}")`）；Claude Code 额外保留 `tool_use`/`tool_result` 摘要（`read_claude_transcript_full`）。相关配置：`hooks.capture_transcript`（默认 `true`）、`hooks.redact_secrets`（默认 `true`）、`hooks.transcript_max_messages`（默认 200）。
+> **v1.3.2（Phase 0）：** 两个 Hook 在原有每轮 `context_memory` 之外，还将脱敏后的完整 transcript 增量写入 `session_transcripts`（key=`stable_memory_key(user_id, f"{client}:{session_id}")`），并对 hook 捕获的 context 消息脱敏；Claude Code 额外保留 `tool_use`/`tool_result` 摘要（`read_claude_transcript_full`）。相关配置：`hooks.capture_transcript`（默认 `true`）、`hooks.redact_secrets`（默认 `true`）、`hooks.transcript_max_messages`（默认 200）。`/api/reflect` 的 `phase: done` 响应同时返回 `trace_used`、`retrieval_traces`、`gate`。
 
 ## MCP 工具
 

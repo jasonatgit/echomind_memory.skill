@@ -376,6 +376,45 @@ class ConfigManager:
                 )
                 self._invalid_keys.add(section_key)
 
+        # Nested block validation: retrieval.injection_gate. Invalid mode or
+        # non-dict block resets the whole block to FALLBACK defaults via
+        # _invalid_keys; invalid list members are filtered by the gate module
+        # (decide_injection) and warned here once at load time.
+        ret_cfg = self._yaml_cache.get("retrieval", {})
+        if isinstance(ret_cfg, dict) and "injection_gate" in ret_cfg:
+            gate = ret_cfg.get("injection_gate")
+            if not isinstance(gate, dict):
+                logger.warning(
+                    "Config retrieval.injection_gate: expected mapping, got %s; "
+                    "using default", type(gate).__name__)
+                self._invalid_keys.add("retrieval.injection_gate")
+            else:
+                mode = gate.get("mode", "shadow")
+                mode_norm = "off" if mode is False else str(mode or "").strip().lower()
+                if mode_norm not in ("off", "shadow", "enforce"):
+                    logger.warning(
+                        "Config retrieval.injection_gate.mode: invalid %r; "
+                        "using default shadow", mode)
+                    self._invalid_keys.add("retrieval.injection_gate.mode")
+                from .injection_gate import VALID_SKIP_REASONS, VALID_GATE_SOURCES
+                for list_key, valid in (("skip_reasons", VALID_SKIP_REASONS),
+                                        ("gate_sources", VALID_GATE_SOURCES)):
+                    if list_key in gate:
+                        raw_list = gate.get(list_key)
+                        items = raw_list if isinstance(raw_list, (list, tuple, set)) else [raw_list]
+                        if not isinstance(raw_list, (list, tuple, set)) and raw_list is not None:
+                            logger.warning(
+                                "Config retrieval.injection_gate.%s: expected list; "
+                                "using default", list_key)
+                            self._invalid_keys.add(f"retrieval.injection_gate.{list_key}")
+                            continue
+                        bad = [x for x in items
+                               if str(x or "").strip().lower() not in valid]
+                        if bad:
+                            logger.warning(
+                                "Config retrieval.injection_gate.%s: ignoring invalid "
+                                "entries %r", list_key, bad)
+
     def get(self, section: str, key: str, default: Any = None) -> Any:
         runtime_key = f"{section}.{key}"
         if runtime_key in self._runtime_overrides:
@@ -452,22 +491,57 @@ class ConfigManager:
         # override is an explicit, validated operator action and always wins.
         for section_key in getattr(self, "_invalid_keys", ()):
             sec, key = section_key.split(".", 1)
-            if sec == section:
-                if f"{sec}.{key}" in self._runtime_overrides:
-                    continue
-                fb_sec = FALLBACK_CONFIG.get(sec, {})
-                if isinstance(fb_sec, dict) and key in fb_sec:
-                    base[key] = copy.deepcopy(fb_sec[key])
-                else:
-                    base.pop(key, None)
+            if sec != section:
+                continue
+            if f"{sec}.{key}" in self._runtime_overrides:
+                continue
+            fb_sec = FALLBACK_CONFIG.get(sec, {})
+            if "." in key:
+                # Nested invalid key (e.g. retrieval.injection_gate.mode):
+                # restore that specific leaf from FALLBACK_CONFIG if known.
+                fb_cur = fb_sec
+                base_cur = base
+                parts = key.split(".")
+                for part in parts[:-1]:
+                    if not isinstance(fb_cur, dict) or part not in fb_cur:
+                        fb_cur = None
+                        break
+                    fb_cur = fb_cur[part]
+                    if not isinstance(base_cur, dict):
+                        break
+                    if part not in base_cur or not isinstance(base_cur[part], dict):
+                        base_cur[part] = {}
+                    base_cur = base_cur[part]
+                if isinstance(fb_cur, dict) and parts[-1] in fb_cur:
+                    if isinstance(base_cur, dict):
+                        base_cur[parts[-1]] = copy.deepcopy(fb_cur[parts[-1]])
+                continue
+            if isinstance(fb_sec, dict) and key in fb_sec:
+                base[key] = copy.deepcopy(fb_sec[key])
+            else:
+                base.pop(key, None)
         # Apply runtime overrides (set via set_runtime) — highest priority.
-        runtime = {}
+        # Dotted keys under a section (e.g. "injection_gate.mode" from
+        # /api/config/parameter or set_runtime("retrieval.injection_gate.mode"))
+        # must land in the nested dict rather than becoming a literal key.
+        def _set_nested(target: dict, dotted: str, value: Any) -> None:
+            parts = dotted.split(".")
+            cur = target
+            for part in parts[:-1]:
+                nxt = cur.get(part)
+                if not isinstance(nxt, dict):
+                    nxt = {}
+                    cur[part] = nxt
+                cur = nxt
+            cur[parts[-1]] = value
+
+        runtime_applied = False
         for kp, kv in self._runtime_overrides.items():
             parts = kp.split(".", 1)
             if len(parts) == 2 and parts[0] == section:
-                runtime[parts[1]] = kv
-        if runtime:
-            _deep_update(base, runtime)
+                _set_nested(base, parts[1], copy.deepcopy(kv))
+                runtime_applied = True
+        del runtime_applied
         return base
 
     def set_runtime(self, key_path: str, value: Any):

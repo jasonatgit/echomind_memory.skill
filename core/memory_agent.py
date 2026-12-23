@@ -1108,7 +1108,11 @@ class MainMemoryAgent:
                             merged_tasks = []
                             seen_t = set()
                             for r in list(db_tasks) + list(legacy_tasks or []):
-                                rid = r.get("id") or r.get("task_id") or r.get("title") or ""
+                                # Both DB FTS and legacy report the original
+                                # task_id; the DB row's stable `id` differs
+                                # from the legacy key and used to duplicate.
+                                rid = (r.get("task_id") or r.get("id")
+                                       or r.get("title") or "")
                                 if rid and rid in seen_t:
                                     continue
                                 if rid:
@@ -1151,6 +1155,36 @@ class MainMemoryAgent:
                 except Exception as exc:
                     logger.debug("FTS research search failed, falling back: %s", exc)
             retrieved["research"] = research_hits
+
+        if features.get("requires_research"):
+            legacy_notes = self.research_agent.search_notes(
+                query=task_context, user_id=user_id, project=project,
+                top_k=research_top_k, profile=profile, tags=tags,
+                tags_match_all=tags_match_all)
+            notes_hits = legacy_notes
+            if self._retrieval_engine == "fts" and self._persistence_enabled:
+                try:
+                    db_notes = self.db.search_notes_fts(
+                        task_context, user_id=user_id, project=project,
+                        profile=profile, tags=tags, tags_match_all=tags_match_all,
+                        limit=research_top_k) if hasattr(self.db, "search_notes_fts") else []
+                    if db_notes:
+                        merged_notes = []
+                        seen_n = set()
+                        for r in list(db_notes) + list(legacy_notes or []):
+                            rid = r.get("id") or r.get("topic") or ""
+                            if rid and rid in seen_n:
+                                continue
+                            if rid:
+                                seen_n.add(rid)
+                            merged_notes.append(r)
+                            if len(merged_notes) >= max(1, int(research_top_k)):
+                                break
+                        notes_hits = merged_notes
+                except Exception as exc:
+                    logger.debug("FTS notes search failed, falling back: %s", exc)
+            if notes_hits:
+                retrieved["notes"] = notes_hits
 
         if self._persistence_enabled:
             recent_contexts = self.db.search_context(user_id, platform=platform, limit=context_limit, profile=profile)
@@ -1596,6 +1630,26 @@ class MainMemoryAgent:
                         relevance=mem.get("relevance", 0.5), trust_score=0.6,
                     ))
 
+            elif source == "notes":
+                for mem in memories:
+                    freshness = self._freshness(mem)
+                    if freshness < self._FRESHNESS_ARCHIVE_THRESHOLD:
+                        continue
+                    relevance = float(mem.get("relevance", 0.5) or 0.5)
+                    base = self._score_base([
+                        (relevance, weights["relevance"]),
+                        (0.6, weights["trust_score"]),
+                    ], boosts=[])
+                    score = base * freshness
+                    topic = mem.get("topic") or ""
+                    content = mem.get("content") or ""
+                    scored.append(MemoryRecord(
+                        source="notes",
+                        content=f"[note] {topic}: {content}"[:500],
+                        importance=round(score, 3), metadata=mem,
+                        relevance=relevance, trust_score=0.6,
+                    ))
+
             elif source == "context":
                 for ctx in memories:
                     freshness = self._freshness(ctx)
@@ -1750,6 +1804,7 @@ class MainMemoryAgent:
                     "task_history": "task_memory",
                     "context": "context_memory",
                     "research": "research_papers",
+                    "notes": "research_notes",
                 }
                 table = table_map.get(source)
                 if not table:
@@ -2739,13 +2794,18 @@ profile=profile, language=lang, experience_id=exp_id,
             # rows with access_count>0, so a single old hit masked a window
             # with zero fresh observations (asymmetric scope).
             since = None
+            until = None
             if hits:
                 since = hits[-1].get("ts")
-            if since:
-                observed = self.db._conn.execute(
-                    "SELECT count(*) FROM knowledge_memory "
-                    "WHERE user_id=? AND access_count > 0 AND last_access_at >= ?",
-                    (user_id, since)).fetchone()[0]
+                until = hits[0].get("ts")
+            conn = getattr(self.db, "_conn", None)
+            if since and until and conn is not None:
+                with self.db._lock:
+                    observed = conn.execute(
+                        "SELECT count(*) FROM knowledge_memory "
+                        "WHERE user_id=? AND access_count > 0 "
+                        "AND last_access_at >= ? AND last_access_at <= ?",
+                        (user_id, since, until)).fetchone()[0]
             else:
                 observed = 0
         except Exception as e:

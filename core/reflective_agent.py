@@ -10,11 +10,41 @@ from typing import List, Dict, Optional, Callable, Union, Tuple
 
 logger = logging.getLogger("ReflectiveAgent")
 
+# Capabilities required for prompt/meta/gate output consistency. An engine
+# artifact without these markers is skipped so deployments do not silently run
+# an older reflection contract.
+_REQUIRED_ENGINE_FEATURES = frozenset({
+    "trace_context",
+    "reflection_gate",
+    "reflection_meta",
+})
+
+
+def _engine_supports_current_contract(mod) -> bool:
+    try:
+        feats = getattr(mod, "_REFLECTION_ENGINE_FEATURES", None)
+        if not feats:
+            return False
+        return _REQUIRED_ENGINE_FEATURES.issubset(set(feats))
+    except Exception:
+        return False
+
+
 _engine = None
 
 try:
-    from . import _native_engine as _engine
+    from . import _native_engine as _native_candidate
 except ImportError:
+    _native_candidate = None
+
+if _native_candidate is not None and _engine_supports_current_contract(_native_candidate):
+    _engine = _native_candidate
+else:
+    if _native_candidate is not None:
+        logger.info(
+            "Reflection engine module lacks current contract markers; "
+            "using built-in fallback engine"
+        )
     try:
         from . import _reflective_fallback as _engine
     except ImportError:
@@ -163,10 +193,10 @@ class ReflectiveAgent:
 
     @staticmethod
     def is_native_engine_available() -> bool:
-        """Return True if the native reflection engine module is available."""
+        """Return True if a native reflection engine with the current contract is available."""
         try:
             from . import _native_engine
-            return True
+            return _engine_supports_current_contract(_native_engine)
         except ImportError:
             return False
 

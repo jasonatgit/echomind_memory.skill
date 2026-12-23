@@ -1641,20 +1641,20 @@ class SqliteStore:
                f"FROM {active_fts} f JOIN {table} t ON t.rowid = f.rowid "
                f"WHERE {active_fts} MATCH ?")
         params: list = [match]
-        if exact_user and user_id is not None:
+        if user_id is not None:
+            # Auxiliary tables (experience/task/research/notes/transcripts) are
+            # strictly tenant-scoped. Unlike knowledge_memory, they never used
+            # the global 'default' sharing rule (the legacy agents filter with
+            # user_id == current_user), so reusing _knowledge_scope_where here
+            # leaked default-tenant rows across users.
             sql += " AND t.user_id = ?"
             params.append(user_id)
-            scope, scope_params = _knowledge_scope_where(
-                None, project, profile, prefix="t")
-            for clause in scope:
-                sql += " AND " + clause
-            params.extend(scope_params)
-        else:
-            scope, scope_params = _knowledge_scope_where(
-                user_id, project, profile, prefix="t")
-            for clause in scope:
-                sql += " AND " + clause
-            params.extend(scope_params)
+        if project is not None:
+            sql += " AND COALESCE(t.project, '') = ?"
+            params.append(project)
+        if profile is not None:
+            sql += " AND COALESCE(t.profile, '') = ?"
+            params.append(profile)
         if tags:
             tag_col_name = tags_col or "tags"
             tag_clause, tag_params = _tag_filter_sql(
@@ -1719,6 +1719,7 @@ class SqliteStore:
                 "task_type": task_type,
                 "success": success,
                 "steps": steps,
+                "steps_sequence": steps,
                 "summary": r.get("summary") or "",
                 "frequency": freq,
                 "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
@@ -1761,6 +1762,8 @@ class SqliteStore:
                 "profile": r.get("profile", "default"),
                 "session_id": r.get("session_id", ""),
                 "session_title": r.get("session_title", ""),
+                "origin_platform": r.get("origin_platform", ""),
+                "origin_client": r.get("origin_client", ""),
                 "tags": _safe_json_loads(r.get("tags"), []),
                 "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
                 "metadata": meta_raw,
@@ -1800,6 +1803,8 @@ class SqliteStore:
                 "relevance": _fts_relevance(r.get("_fts_rank", 0.0)),
                 "created_at": r.get("created_at", ""),
                 "last_access_at": r.get("last_access_at", ""),
+                "origin_platform": r.get("origin_platform", ""),
+                "origin_client": r.get("origin_client", ""),
                 "project": r.get("project", "default"),
                 "profile": r.get("profile", "default"),
                 "metadata": meta_raw,
@@ -1826,6 +1831,8 @@ class SqliteStore:
                 "content": r.get("content") or "",
                 "linked_papers": _safe_json_loads(r.get("linked_papers"), []),
                 "tags": _safe_json_loads(r.get("tags"), []),
+                "origin_platform": r.get("origin_platform", ""),
+                "origin_client": r.get("origin_client", ""),
                 "project": r.get("project", "default"),
                 "profile": r.get("profile", "default"),
                 "created_at": r.get("created_at", ""),
@@ -2129,6 +2136,23 @@ class SqliteStore:
         rows = [r for r in (rows or []) if isinstance(r, dict) and r.get("knowledge_id")]
         if not rows:
             return 0
+        # Reject intra-batch cross-tenant duplicate ids before touching the DB,
+        # and collapse same-owner duplicates (last occurrence wins) so the
+        # returned count matches the rows actually written.
+        dedup: Dict[str, Dict] = {}
+        batch_owners: Dict[str, str] = {}
+        for r in rows:
+            kid = r["knowledge_id"]
+            user_id = r.get("user_id", "default")
+            prev_owner = batch_owners.get(kid)
+            if prev_owner is not None and prev_owner != user_id:
+                raise ValueError(
+                    f"knowledge id {kid!r} appears multiple times in batch "
+                    f"with different users ({prev_owner!r} vs {user_id!r})"
+                )
+            batch_owners[kid] = user_id
+            dedup[kid] = r
+        rows = list(dedup.values())
         with self._lock:
             # Ownership guard in one query.
             ids = [r["knowledge_id"] for r in rows]
@@ -2184,7 +2208,7 @@ class SqliteStore:
                     int(r.get("chunk_total", 1) or 1),
                     _acc_explicit, _acc, content_changed,
                 ))
-            self._conn.executemany("""
+            cursor = self._conn.executemany("""
                 INSERT INTO knowledge_memory (id, domain, content, metadata, trust_score,
                     entry_type, prerequisites, output_template, user_id, project, profile,
                     session_id, session_title, tags, language, access_count,
@@ -2215,6 +2239,11 @@ class SqliteStore:
                 WHERE knowledge_memory.user_id = excluded.user_id
             """, params)
             self._maybe_commit()
+            # executemany rowcount is the number of rows actually inserted or
+            # updated; fall back to the unique batch size when the driver does
+            # not report it.
+            if cursor is not None and getattr(cursor, "rowcount", -1) is not None and cursor.rowcount >= 0:
+                return int(cursor.rowcount)
             return len(params)
 
     @with_retry_on_busy()
@@ -2423,22 +2452,23 @@ class SqliteStore:
     @_require_conn
     def search_transcripts(self, query: str, user_id: str = None,
                            project: str = None, limit: int = 5) -> List[Dict]:
-        # v1.3.2 (Phase 0): FTS first (exact user/project semantics preserved),
-        # fall back to the legacy LIKE scan on FTS miss/unavailability.
+        # v1.3.2 (Phase 0): FTS first, then merge LIKE matches for FTS misses
+        # (substrings / tokenization-gap queries) and fall back fully on FTS
+        # unavailability. Scope predicates are strict for both paths.
+        fts_rows = []
         if getattr(self, "_fts_enabled", False):
             try:
                 fts_rows = self._search_fts_rows(
                     "transcripts_fts", "session_transcripts", query,
                     user_id=user_id, project=project, limit=limit,
                     exact_user=True)
-                if fts_rows:
-                    out = []
-                    for r in fts_rows:
-                        r.pop("_fts_rank", None)
-                        out.append(r)
-                    return out
+                for r in fts_rows:
+                    r.pop("_fts_rank", None)
             except Exception as exc:
                 logger.debug("transcripts FTS failed, falling back to LIKE: %s", exc)
+                fts_rows = []
+        if len(fts_rows) >= limit:
+            return fts_rows[:limit]
         # Escape LIKE wildcards to prevent unintended broad matching
         safe_query = query.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
         where_parts = []
@@ -2453,10 +2483,22 @@ class SqliteStore:
         sql = f"SELECT * FROM session_transcripts{w}(messages LIKE ? ESCAPE '\\' OR compressed_summary LIKE ? ESCAPE '\\')"
         params += [f"%{safe_query}%", f"%{safe_query}%"]
         sql += f" ORDER BY updated_at DESC LIMIT ?"
-        params.append(limit)
+        params.append(max(1, int(limit)))
         with self._lock:
             rows = self._conn.execute(sql, params).fetchall()
-        return [dict(r) for r in rows]
+        like_rows = [dict(r) for r in rows]
+        if not fts_rows:
+            return like_rows
+        seen = {r.get("session_id") for r in fts_rows}
+        merged = list(fts_rows)
+        for r in like_rows:
+            if r.get("session_id") in seen:
+                continue
+            seen.add(r.get("session_id"))
+            merged.append(r)
+            if len(merged) >= limit:
+                break
+        return merged[:limit]
 
     # ── Reflection ───────────────────────────────────────
 
@@ -2599,11 +2641,17 @@ class SqliteStore:
             params.append(profile)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT id, user_id, title, status, steps, created_at, project, tags, session_id, profile "
+                f"SELECT id, user_id, title, status, steps, created_at, project, tags, session_id, profile, metadata "
                 f"FROM task_memory WHERE {where} ORDER BY created_at DESC LIMIT ?",
                 params + [count],
             ).fetchall()
-            records = [dict(r) for r in rows]
+            records = []
+            for r in rows:
+                rec = dict(r)
+                meta = _safe_json_loads(rec.get("metadata"), {})
+                if isinstance(meta, dict) and meta.get("task_id"):
+                    rec["task_id"] = meta["task_id"]
+                records.append(rec)
         # Enrich with content summary from experience_memory for reflection engine
         # M-R8 fix: batch all session lookups into a single WHERE ... IN query
         # instead of one query per record (N+1). Same (user, session) → summary
@@ -2633,19 +2681,37 @@ class SqliteStore:
             else:
                 rec["content"] = rec.get("title", "")
         # v1.3.2 (Phase 0): attach persisted retrieval traces (trace rows are
-        # keyed `<session>:trace` under stable_memory_key(user_id, ...)). Batch
-        # lookup, strictly scoped to this user; never fails the caller.
+        # keyed `<session>:trace` or `<task_id>:trace` under
+        # stable_memory_key(user_id, ...)). Batch lookup, strictly scoped to
+        # this user; never fails the caller.
+        trace_ids = sorted({
+            tid for rec in records
+            for tid in (rec.get("session_id"), rec.get("task_id"), rec.get("id"))
+            if tid
+        })
         traces = {}
         try:
-            traces = self.get_retrieval_traces_batch(user_id, sids)
+            traces = self.get_retrieval_traces_batch(user_id, trace_ids)
         except Exception:
             logger.debug("get_recent_episodic trace batch failed", exc_info=True)
         for rec in records:
-            sid = rec.get("session_id", "")
-            tr = traces.get(sid) if sid else None
-            if tr:
-                rec["trace"] = tr
+            for key in (rec.get("session_id"), rec.get("task_id"), rec.get("id")):
+                tr = traces.get(key) if key else None
+                if tr:
+                    rec["trace"] = tr
+                    break
         return records
+
+    @_require_conn
+    def get_gate_paired_samples(self, user_id: str):
+        """Return ``(base_items, cand_items)`` for the reflection admission gate.
+
+        v1.3.2 has no per-entry before/after hit-event log, so no trustworthy
+        paired sample exists yet. Returning ``None`` keeps the gate honest
+        (``insufficient``) instead of fabricating a comparison; a future schema
+        (or a store override/test double) can implement the same interface.
+        """
+        return None
 
     @_require_conn
     def get_retrieval_traces_batch(self, user_id: str,

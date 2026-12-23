@@ -175,9 +175,11 @@ answered with the same empty fail-open responses.
 
 > **v1.3.2 (Phase 0):** Hooks additionally persist a redacted full-transcript
 delta into `session_transcripts` (`stable_memory_key(user_id, f"{client}:{session_id}")`),
-and Claude Code preserves `tool_use`/`tool_result` summaries. Config:
+redact hook-captured context messages, and Claude Code preserves
+`tool_use`/`tool_result` summaries. Config:
 `hooks.capture_transcript` (default true), `hooks.redact_secrets` (default true),
-`hooks.transcript_max_messages` (default 200).
+`hooks.transcript_max_messages` (default 200). `/api/reflect` `phase: done`
+responses also include `trace_used`, `retrieval_traces`, and `gate`.
 
 ### MCP Tools
 

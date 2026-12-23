@@ -641,12 +641,18 @@ def api_reflect(req: ReflectRequest, auth=Depends(verify_api_key)):
                 rules = len(output.procedural_rules)
                 knowledge = len(output.new_knowledge)
                 confidence = output.confidence
+                trace_used = bool(getattr(output, "trace_used", False))
+                retrieval_traces = list(getattr(output, "retrieval_traces", []) or [])
+                gate = dict(getattr(output, "gate", {}) or {})
             elif isinstance(output, dict):
                 insights = len(output.get("key_insights", []))
                 preferences = len(output.get("user_preferences", []))
                 rules = len(output.get("procedural_rules", []))
                 knowledge = len(output.get("new_knowledge", []))
                 confidence = output.get("confidence", 0.0)
+                trace_used = bool(output.get("trace_used", False))
+                retrieval_traces = list(output.get("retrieval_traces", []) or [])
+                gate = dict(output.get("gate", {}) or {})
             else:
                 # Raw string or unexpected type
                 insights = 0
@@ -654,6 +660,9 @@ def api_reflect(req: ReflectRequest, auth=Depends(verify_api_key)):
                 rules = 0
                 knowledge = 0
                 confidence = 0.0
+                trace_used = False
+                retrieval_traces = []
+                gate = {}
             return {
                 "phase": "done",
                 "insights": insights,
@@ -661,6 +670,9 @@ def api_reflect(req: ReflectRequest, auth=Depends(verify_api_key)):
                 "rules": rules,
                 "knowledge": knowledge,
                 "confidence": confidence,
+                "trace_used": trace_used,
+                "retrieval_traces": retrieval_traces,
+                "gate": gate,
             }
     except HTTPException:
         raise

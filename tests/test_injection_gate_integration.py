@@ -123,3 +123,82 @@ def test_hermes_prefetch_shadow_still_formats():
     assert "<memory-context>" in text
     assert "release train leaves Friday" in text
     assert provider._last_recall_count == 1
+
+
+def test_hermes_partial_gate_drops_stale_evidence_and_caps_count():
+    keep = _rec("user", "prefs only")
+    drop = _rec("knowledge", "dropped knowledge")
+    result = _result([drop, keep], _ev(True, "low_coverage"))
+    provider = object.__new__(EchomindMemoryProvider)
+    provider._skip_writes = False
+    provider._agent = _Agent(result)
+    provider._agent.cfg = _Cfg("enforce")
+    provider._user_id = "u"
+    provider._project_id = "p"
+    provider._session_id = "s"
+    provider._profile = "default"
+    provider._last_recall_count = 0
+    text = provider.prefetch("q", "s")
+    assert "prefs only" in text
+    assert "dropped knowledge" not in text
+    assert "support_ids" not in text  # original evidence block not leaked
+    assert provider._last_recall_count == 1
+
+    many = [_rec("knowledge", f"mem {i}") for i in range(8)]
+    provider2 = object.__new__(EchomindMemoryProvider)
+    provider2._skip_writes = False
+    provider2._agent = _Agent(_result(many, _ev(False, "strong", 0.9)))
+    provider2._agent.cfg = _Cfg("enforce")
+    provider2._user_id = "u"
+    provider2._project_id = "p"
+    provider2._session_id = "s"
+    provider2._profile = "default"
+    provider2._last_recall_count = 0
+    text2 = provider2.prefetch("q", "s")
+    assert text2.count("\n- [") == 5
+    assert provider2._last_recall_count == 5
+
+
+def test_hermes_empty_query_does_not_inject():
+    result = _result([_rec("user", "prefs only")], _ev(True, "no_match"))
+    provider = object.__new__(EchomindMemoryProvider)
+    provider._skip_writes = False
+    provider._agent = _Agent(result)
+    provider._agent.cfg = _Cfg("enforce")
+    provider._user_id = "u"
+    provider._project_id = "p"
+    provider._session_id = "s"
+    provider._profile = "default"
+    provider._last_recall_count = 3
+    assert provider.prefetch("", "s") == ""
+    assert provider._last_recall_count == 0
+    assert provider.prefetch("   ", "s") == ""
+
+
+def test_hook_uses_agent_cfg_and_opencode_end_to_end(monkeypatch):
+    import adapters.hooks_api as ha
+
+    class Cfg:
+        def __init__(self, mode):
+            self.gate = {"mode": mode, "skip_reasons": ["no_match"],
+                         "gate_sources": ["knowledge"]}
+
+        def get_section(self, name):
+            return {"injection_gate": self.gate} if name == "retrieval" else {}
+
+    result = _result([_rec("knowledge")], _ev(True, "no_match"))
+    agent = _Agent(result)
+    agent.cfg = Cfg("enforce")
+    # _injection_gate_cfg() with agent must prefer agent.cfg even when the
+    # global config says shadow/off.
+    assert ha._injection_gate_cfg(agent)["mode"] == "enforce"
+    out = ha.handle_opencode_hook(agent, {
+        "action": "recall", "query": "unrelated", "user_id": "u",
+        "project": "p", "session_id": "s"})
+    assert out["context"] == ""
+    assert out["count"] == 0
+
+    out_claude = ha.handle_claude_hook(agent, {
+        "hook_event_name": "UserPromptSubmit", "prompt": "unrelated",
+        "user_id": "u", "project": "p", "session_id": "s"})
+    assert out_claude == {}

@@ -18,6 +18,20 @@
 | P0-H | Hook 脱敏与 transcript 捕获 | 新增 `core/privacy.py`（`redact_secrets` / `redact_messages`）；`adapters/hooks_api.py` 新增 `_capture_transcript()` 将脱敏后的完整 transcript 增量写入 `session_transcripts`（按 `stable_memory_key(user_id, f"{client}:{session_id}")` 隔离），Claude Code 新增 `read_claude_transcript_full()` 保留 `tool_use` / `tool_result` 摘要；`hermes_provider.on_session_end` 保存 transcript 前应用脱敏；新增配置 `hooks.capture_transcript` / `hooks.redact_secrets` / `hooks.transcript_max_messages` |
 | P0-I | 文档与版本同步 | 5 处版本号同步至 `1.3.2`；更新 `AGENTS.md`、`docs/API*.md`、`docs/INTEGRATIONS*.md`、`echomind_config.yaml`、`config.example.yaml`；旧规划 `doc/EchoMind演进规划-v1.3-v2.0.md` 归档至 `doc/archive/` |
 
+### v1.3.2 复核修复（2026-12-23）
+
+v1.3.2 二次核验发现并修复以下契约/隔离缺口（均有回归测试；无 schema 迁移，`user_version` 保持 15）：
+
+| 领域 | 修复 |
+|------|------|
+| **反思引擎契约（V132-H-1）** | 反思引擎选择要求显式契约标记（`trace_context`、`reflection_gate`、`reflection_meta`）；缺少标记的旧引擎产物自动回退内置引擎，避免 trace→prompt、gate 结论与 reflection meta 静默丢失。 |
+| **反思 gate 与输出字段（V132-H-4）** | `ReflectionOutput` 新增 `gate`、`trace_used`、`retrieval_traces`（经模型转换/HTTP API 不再丢失）；`enforce` 在真实配对结论拒绝时仅阻断 gate 管辖的知识写入（insights/preferences 仍消费），`get_gate_paired_samples()` 作为显式 store 接口在无真实前后样本时返回 `None`，reflection `meta` 持久化 `gate`。 |
+| **辅助 FTS 租户作用域（V132-H-2/H-8/M-4）** | 辅助表 FTS（`experience/task/research/notes/transcripts`）严格 `user_id=` 过滤（不再共享 `default`），project/profile 精确匹配；transcripts 在 FTS 不足时合并 LIKE 补充命中并保持严格 project 过滤；task/research/notes FTS 暴露 `origin_platform`/`origin_client`。 |
+| **任务历史去重与 notes 检索（V132-H-3/M-3）** | `task_history` 合并按原始 `task_id` 去重（不再出现 FTS+legacy 重复注入）；`requires_research` 时接入 research notes 检索与评分（`notes` 来源）。 |
+| **Hook 脱敏与捕获（V132-H-5/H-6/M-7）** | 脱敏覆盖 JSON/转义 JSON 键、`Authorization: Basic`、转义引号及文本块，同时保留非敏感标识符（`max_tokens`、`token_count`、`tokenizer`、`input_tokens`、`token_limit`）；`_store_messages` / Hermes 写入前脱敏；transcript 合并保留合法重复短消息；hook 配置读取 per-agent `agent.cfg`。 |
+| **写路径（V132-H-7）** | `save_knowledge_batch` 拒绝同批次跨用户重复 id，并返回真实写入行数（同用户重复折叠，后者胜出）。 |
+| **RL / LLM / 近重复（V132-M-1/M-2/M-6）** | `_maybe_verify_improvement` 的 observed 计数受 hit-history 窗口上下界约束（`>= 最早 AND <= 最新`），回归测试直接断言传入的 observed；`near_dup._tokens` 过滤停用词；`LLMClient` 尊重显式 `0` 数值配置并在熔断冷却结束后半开重置。 |
+
 ### 新增配置键
 
 - `llm.retry_attempts`（3）、`llm.retry_base_sleep`（0.5）、`llm.retry_max_sleep`（30.0）、`llm.circuit_fail_threshold`（5）、`llm.circuit_cooldown_s`（30.0）

@@ -7,6 +7,15 @@ from collections import Counter
 
 logger = logging.getLogger("ReflectiveFallback")
 
+# Capability marker consumed by core.reflective_agent to pick an engine that
+# implements the current reflection contract (trace->prompt, gate verdict,
+# persisted meta). Missing markers mean an older engine is skipped.
+_REFLECTION_ENGINE_FEATURES = frozenset({
+    "trace_context",
+    "reflection_gate",
+    "reflection_meta",
+})
+
 
 def _build_prompt(context, config):
     return ""
@@ -260,7 +269,8 @@ def _process_reflection(
     for r in (records or []):
         if isinstance(r, dict) and isinstance(r.get("trace"), dict) and r["trace"]:
             _record_traces.append({
-                "session_id": r.get("session_id", ""),
+                "session_id": (r.get("session_id") or r.get("task_id")
+                               or r.get("id", "")),
                 "trace": r["trace"],
             })
     output["trace_used"] = bool(_record_traces)
@@ -331,12 +341,20 @@ def _process_reflection(
                     verdict = held_out_paired_gate(
                         base_i, cand_i, reg_cap=gate_reg_cap, n_boot=gate_n_boot)
                     verdict["mode"] = "enforce"
+                    verdict["enforced"] = True
                     output["gate"] = verdict
                 else:
+                    enforce_missing = (
+                        gate_mode == "enforce" and gate_enforce and not paired)
                     output["gate"] = {
-                        "accept": False, "status": "shadow",
-                        "mode": "shadow",
-                        "reason": "shadow evaluation: post-merge paired evidence not measured yet",
+                        "accept": False,
+                        "status": "insufficient" if enforce_missing else "shadow",
+                        "mode": "enforce" if enforce_missing else "shadow",
+                        "reason": (
+                            "enforce requested but no real paired samples available"
+                            if enforce_missing else
+                            "shadow evaluation: post-merge paired evidence not measured yet"
+                        ),
                         "n_items": observed_n,
                     }
         except Exception as e:
@@ -347,17 +365,30 @@ def _process_reflection(
     # v1.3.2 (Phase 0): expose trace usage on the returned output too.
     output["trace_used"] = bool(_record_traces)
     output["retrieval_traces"] = _record_traces[:8]
+    # Enforce mode blocks only the gate-governed knowledge writes
+    # (new_knowledge / procedural_rules) when a real paired verdict rejected
+    # them; insights, preferences, RL decay and the reflection record are
+    # still consumed/observed.
+    consume_output = output
+    gate_verdict = output.get("gate") if isinstance(output.get("gate"), dict) else {}
+    if (gate_mode == "enforce" and gate_enforce
+            and gate_verdict.get("enforced")
+            and not gate_verdict.get("accept")):
+        consume_output = dict(output)
+        consume_output["new_knowledge"] = []
+        consume_output["procedural_rules"] = []
+        gate_verdict["blocked_knowledge"] = True
     if memory_agent is not None:
         knowledge_agent = getattr(memory_agent, "knowledge_agent", None)
         if knowledge_agent is not None:
             # P1-12 (v1.2.16 audit): pass user_id so reflection knowledge lands
             # in the user's own tenant, not the shared "default" bucket.
-            _merge_semantic(output, knowledge_agent, user_id)
-            _merge_procedural(output, knowledge_agent, user_id)
+            _merge_semantic(consume_output, knowledge_agent, user_id)
+            _merge_procedural(consume_output, knowledge_agent, user_id)
         user_agent = getattr(memory_agent, "user_agent", None)
         if user_agent is not None:
-            _merge_user_preferences(output, user_id, platform, user_agent)
-        _update_rl_weights(output, memory_agent)
+            _merge_user_preferences(consume_output, user_id, platform, user_agent)
+        _update_rl_weights(consume_output, memory_agent)
         # P1-12: persist the reflection-derived knowledge to SQLite so it
         # survives restart. _merge_semantic/_merge_procedural only updated the
         # in-memory store; without this the insights vanished on reload and
@@ -365,9 +396,9 @@ def _process_reflection(
         try:
             persist = getattr(memory_agent, "store_reflection_knowledge", None)
             if persist is not None:
-                items = list(output.get("key_insights") or []) + \
-                        list(output.get("new_knowledge") or []) + \
-                        list(output.get("procedural_rules") or [])
+                items = list(consume_output.get("key_insights") or []) + \
+                        list(consume_output.get("new_knowledge") or []) + \
+                        list(consume_output.get("procedural_rules") or [])
                 if items:
                     # Reflection must land in the scope of the source records,
                     # not the shared default bucket.
@@ -419,6 +450,7 @@ def _process_reflection(
             "source": output.get("source", "reflection"),
             "trace_used": bool(output.get("trace_used", False)),
             "retrieval_traces": _record_traces[:8],
+            "gate": output.get("gate") if isinstance(output.get("gate"), dict) else {},
         },
     }
     if store is not None:

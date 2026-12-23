@@ -423,6 +423,9 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         """
         if self._skip_writes or not self._agent:
             return ""
+        if not str(query or "").strip():
+            self._last_recall_count = 0
+            return ""
 
         try:
             result = self._agent.retrieve_for_task(
@@ -434,6 +437,7 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 session_id=self._session_id,
                 profile=self._profile,
             )
+            decision = None
             try:
                 decision = decide_injection(result, config=self._injection_gate_cfg())
                 log_injection_gate(decision, client="hermes")
@@ -445,9 +449,15 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 logger.warning("injection gate failed; falling back to legacy prefetch",
                                exc_info=True)
                 records = result.get("retrieved_memories", [])
-            self._last_recall_count = len(records)
-            return self._format_prefetch_context(
-                {**result, "retrieved_memories": records})
+            rendered = min(len(records or []), 5)
+            self._last_recall_count = rendered
+            formatted_result = {**result, "retrieved_memories": records}
+            if decision is not None and decision.mode == "enforce" and decision.would_skip:
+                # Partial gate: do not expose the original evidence block
+                # (it can reference dropped records / claim abstention while
+                # user records are still injected).
+                formatted_result["evidence"] = {}
+            return self._format_prefetch_context(formatted_result)
         except Exception as e:
             logger.error(f"prefetch error: {e}")
             return ""
@@ -504,6 +514,16 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                     return True
         return False
 
+    def _redact_secrets_enabled(self) -> bool:
+        try:
+            cfg = getattr(self, "_cfg", None) or getattr(self._agent, "cfg", None)
+            if cfg is None:
+                from core.config_manager import get_config_manager
+                cfg = get_config_manager()
+            return bool(cfg.get("hooks", "redact_secrets", True))
+        except Exception:
+            return True
+
     def sync_turn(self, user_content: str, assistant_content: str, *,
                   session_id: str = "", messages: Optional[List[Dict]] = None,
                   turn_author: Optional[Dict[str, Any]] = None):
@@ -532,6 +552,12 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 {"role": "assistant", "content": assistant_content},
             ]
         )
+        if self._redact_secrets_enabled():
+            try:
+                from core.privacy import redact_messages
+                ctx_messages = redact_messages(ctx_messages)
+            except Exception:
+                pass
 
         # O-3: Detect user correction signals for immediate reflection
         correction = self._detect_correction(user_content)
@@ -666,12 +692,7 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 try:
                     # v1.3.2 (Phase 0): redact secrets before persisting the
                     # raw transcript (default on; configurable via hooks.redact_secrets).
-                    try:
-                        from core.config_manager import get_config_manager
-                        _redact = bool(get_config_manager().get(
-                            "hooks", "redact_secrets", True))
-                    except Exception:
-                        _redact = True
+                    _redact = self._redact_secrets_enabled()
                     _msgs = messages
                     if _redact:
                         from core.privacy import redact_messages
@@ -691,6 +712,9 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 for m in messages[-10:]
                 if isinstance(m, dict) and "role" in m and "content" in m
             ]
+            if self._redact_secrets_enabled() and clean_messages:
+                from core.privacy import redact_messages
+                clean_messages = redact_messages(clean_messages)
             if not clean_messages:
                 return
             ok = self._agent.store(
@@ -778,11 +802,15 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         if self._skip_writes or not self._agent or not messages:
             return ""
         try:
+            ctx = messages[-20:]
+            if self._redact_secrets_enabled():
+                from core.privacy import redact_messages
+                ctx = redact_messages(ctx)
             # Store messages about to be compressed into long-term memory
             ok = self._agent.store(
                 user_id=self._user_id,
                 task_id=f"{self._session_id}:compress",
-                context=messages[-20:],
+                context=ctx,
                 task_status="compressed",
                 project=self._project_id,
                 session_id=self._session_id,
@@ -811,16 +839,20 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         if self._skip_writes or not self._agent:
             return
         try:
+            delegation_ctx = [
+                {"role": "user", "content": f"[Delegation Task]\n{task}"},
+                {
+                    "role": "assistant",
+                    "content": f"[Delegation Result]\n{result[:2000]}",
+                },
+            ]
+            if self._redact_secrets_enabled():
+                from core.privacy import redact_messages
+                delegation_ctx = redact_messages(delegation_ctx)
             ok = self._agent.store(
                 user_id=self._user_id,
                 task_id=f"{self._session_id}:delegation:{child_session_id}",
-                context=[
-                    {"role": "user", "content": f"[Delegation Task]\n{task}"},
-                    {
-                        "role": "assistant",
-                        "content": f"[Delegation Result]\n{result[:2000]}",
-                    },
-                ],
+                context=delegation_ctx,
                 task_status="delegated",
                 success=True,
                 platform=PLATFORM,
@@ -860,6 +892,9 @@ class EchomindMemoryProvider(_MemoryProviderBase):
             {"role": "assistant", "content": content},
         ]
         try:
+            if self._redact_secrets_enabled():
+                from core.privacy import redact_messages
+                mirror = redact_messages(mirror)
             ok = self._agent.store(
                 user_id=self._user_id,
                 task_id=f"{self._session_id}:memory:{action}",

@@ -25,6 +25,20 @@ class LLMClient:
     """
 
     def __init__(self, config: dict):
+        def _cfg_num(key, default, cast, floor=None, minimum=None):
+            raw = config.get(key)
+            if raw is None:
+                return default
+            try:
+                val = cast(raw)
+            except (TypeError, ValueError):
+                return default
+            if minimum is not None and val < minimum:
+                val = minimum
+            if floor is not None and val < floor:
+                val = floor
+            return val
+
         self._provider = config.get("provider", "openai_compatible")
         self._endpoint = self._resolve_endpoint(config)
         self._api_key = self._resolve_api_key(config)
@@ -35,12 +49,16 @@ class LLMClient:
         self._semantic_model = config.get("semantic_model", "") or self._model
         self._semantic_temperature = config.get("semantic_temperature", 0)
         self._semantic_max_tokens = config.get("semantic_max_tokens", 4)
-        # v1.3.2 (Phase 0): retry policy + circuit breaker.
-        self._retry_attempts = max(1, int(config.get("retry_attempts", 3) or 3))
-        self._retry_base_sleep = max(0.0, float(config.get("retry_base_sleep", 0.5) or 0.0))
-        self._retry_max_sleep = max(0.0, float(config.get("retry_max_sleep", 30.0) or 30.0))
-        self._circuit_fail_threshold = max(1, int(config.get("circuit_fail_threshold", 5) or 5))
-        self._circuit_cooldown_s = max(0.0, float(config.get("circuit_cooldown_s", 30.0) or 30.0))
+        # v1.3.2 (Phase 0): retry policy + circuit breaker. Explicit zeros are
+        # honored (e.g. retry_max_sleep=0 / circuit_cooldown_s=0) instead of
+        # being replaced by defaults via truthiness.
+        self._retry_attempts = _cfg_num("retry_attempts", 3, int, minimum=1)
+        self._retry_base_sleep = _cfg_num("retry_base_sleep", 0.5, float, minimum=0.0)
+        self._retry_max_sleep = _cfg_num("retry_max_sleep", 30.0, float, minimum=0.0)
+        self._circuit_fail_threshold = _cfg_num(
+            "circuit_fail_threshold", 5, int, minimum=1)
+        self._circuit_cooldown_s = _cfg_num(
+            "circuit_cooldown_s", 30.0, float, minimum=0.0)
         self._consecutive_failures = 0
         self._circuit_open_until = 0.0
 
@@ -174,11 +192,17 @@ class LLMClient:
         if self._api_key:
             headers["Authorization"] = f"Bearer {self._api_key}"
 
-        # v1.3.2 (Phase 0): circuit breaker — fail fast while open.
-        if time.monotonic() < self._circuit_open_until:
-            logger.warning("LLM circuit open; failing fast (%.1fs remaining)",
-                           self._circuit_open_until - time.monotonic())
-            return ""
+        # v1.3.2 (Phase 0): circuit breaker — fail fast while open. Once the
+        # cooldown has elapsed, reset to half-open (clear failure counter) so a
+        # single probe can succeed or reopen the circuit cleanly.
+        now = time.monotonic()
+        if self._circuit_open_until > 0:
+            if now < self._circuit_open_until:
+                logger.warning("LLM circuit open; failing fast (%.1fs remaining)",
+                               self._circuit_open_until - now)
+                return ""
+            self._consecutive_failures = 0
+            self._circuit_open_until = 0.0
 
         body = {
             "model": overrides.get("model", self._model),
@@ -238,6 +262,7 @@ class LLMClient:
                 status = getattr(getattr(e, "response", None), "status_code", 0)
                 if status in permanent_4xx:
                     logger.warning("LLM permanent HTTP %s; no retry", status)
+                    self._record_transient_failure()
                     return ""
                 last_exc = e
                 self._record_transient_failure()

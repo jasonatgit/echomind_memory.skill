@@ -63,9 +63,11 @@ def _default_project() -> str:
         return "default"
 
 
-def _hook_cfg(key: str, default: Any) -> Any:
+def _hook_cfg(key: str, default: Any, agent=None) -> Any:
     try:
-        value = get_config_manager().get("hooks", key, default=default)
+        manager = getattr(agent, "cfg", None) if agent is not None else None
+        manager = manager or get_config_manager()
+        value = manager.get("hooks", key, default=default)
         return default if value is None else value
     except Exception:
         return default
@@ -284,6 +286,7 @@ def read_claude_transcript_full(path: Optional[str],
                     btype = block.get("type")
                     if btype in ("text", "input_text"):
                         text = str(block.get("text") or "").strip()
+                        text = redact_secrets(text).strip()
                         if text:
                             messages.append({"role": role or "user",
                                              "content": text[:MAX_MESSAGE_CHARS]})
@@ -365,9 +368,11 @@ def _last_turn_pair(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 # ── recall / briefing ──────────────────────────────────────────────────────
 
-def _injection_gate_cfg() -> dict:
+def _injection_gate_cfg(agent=None) -> dict:
     try:
-        gate = get_config_manager().get_section("retrieval").get("injection_gate", {})
+        agent_cfg = getattr(agent, "cfg", None) if agent is not None else None
+        manager = agent_cfg if agent_cfg is not None else get_config_manager()
+        gate = manager.get_section("retrieval").get("injection_gate", {})
         return gate if isinstance(gate, dict) else {}
     except Exception:
         return {}
@@ -393,7 +398,12 @@ def _recall_block(agent, query: str, user_id: str, profile: str,
             max_results=6,
         )
         try:
-            decision = decide_injection(result, config=_injection_gate_cfg())
+            try:
+                gate_cfg = _injection_gate_cfg(agent)
+            except TypeError:
+                # Backward-compatible fallback for monkeypatched zero-arg stubs.
+                gate_cfg = _injection_gate_cfg()
+            decision = decide_injection(result, config=gate_cfg)
             log_injection_gate(decision, client=client)
             if decision.action == "skip":
                 return "", 0
@@ -435,7 +445,7 @@ def _capture_transcript(agent, *, client: str, user_id: str, profile: str,
     tool actions / diffs / full context survive and can be searched by FTS.
     Fail-open: any failure is logged and never blocks the hook response.
     """
-    if not _safe_bool(_hook_cfg("capture_transcript", True), True):
+    if not _safe_bool(_hook_cfg("capture_transcript", True, agent), True):
         return 0
     if not messages:
         return 0
@@ -443,8 +453,8 @@ def _capture_transcript(agent, *, client: str, user_id: str, profile: str,
         db = getattr(agent, "db", None)
         if db is None or not getattr(db, "_conn", None):
             return 0
-        max_msgs = int(_hook_cfg("transcript_max_messages", 200) or 200)
-        do_redact = _safe_bool(_hook_cfg("redact_secrets", True), True)
+        max_msgs = int(_hook_cfg("transcript_max_messages", 200, agent) or 200)
+        do_redact = _safe_bool(_hook_cfg("redact_secrets", True, agent), True)
         cleaned: List[Dict[str, str]] = []
         for item in messages:
             if not isinstance(item, dict):
@@ -476,17 +486,34 @@ def _capture_transcript(agent, *, client: str, user_id: str, profile: str,
                     existing = parsed
         except Exception:
             existing = []
-        seen = set()
-        merged: List[Dict[str, str]] = []
-        for m in list(existing) + cleaned:
-            if not isinstance(m, dict):
-                continue
-            fp = (str(m.get("role", "")), str(m.get("content", "")))
-            if fp in seen:
-                continue
-            seen.add(fp)
-            merged.append({"role": fp[0], "content": fp[1]})
+        # Merge by exact content sequence: if the incoming cleaned list equals
+        # the stored list or extends it (common on Stop re-fire), append only
+        # the delta instead of collapsing repeated short turns.
+        existing_norm = [
+            {"role": str(m.get("role", "")), "content": str(m.get("content", ""))}
+            for m in existing if isinstance(m, dict)
+        ]
+        if existing_norm and cleaned[:len(existing_norm)] == existing_norm:
+            merged = existing_norm + cleaned[len(existing_norm):]
+        elif cleaned == existing_norm:
+            merged = existing_norm
+        else:
+            # Incoming is a different/overlapping window: keep existing, then
+            # append messages not already at the tail of existing (bounded
+            # overlap scan), preserving legitimate repeated short messages.
+            merged = list(existing_norm)
+            max_overlap = min(len(merged), len(cleaned))
+            for n in range(max_overlap, 0, -1):
+                if merged[-n:] == cleaned[:n]:
+                    merged.extend(cleaned[n:])
+                    break
+            else:
+                merged.extend(cleaned)
         merged = merged[-max_msgs:]
+        if existing_norm and merged == existing_norm:
+            # Re-delivered identical transcript (Stop re-fire / idle): avoid
+            # rewriting the row and re-indexing both FTS copies.
+            return len(cleaned)
         db.save_transcript(
             tkey, user_id, merged, project=project, profile=profile,
             origin_platform=client, origin_client=client)
@@ -524,10 +551,12 @@ def _store_messages(agent, *, client: str, user_id: str, profile: str,
         return {"status": "duplicate"}
 
     try:
+        do_redact = _safe_bool(_hook_cfg("redact_secrets", True, agent), True)
+        store_messages = redact_messages(messages) if do_redact else messages
         ok = agent.store(
             user_id=user_id,
             task_id=task_id,
-            context=messages,
+            context=store_messages,
             task_status="in_progress",
             success=False,
             # A hook-captured turn is not a curated experience, and the
