@@ -24,6 +24,7 @@ if _pkg_dir not in sys.path:
     sys.path.insert(0, _pkg_dir)
 
 from core.memory_agent import MainMemoryAgent
+from core.injection_gate import decide_injection, log_injection_gate
 
 # Hermes v0.23.1 memory-provider contract. Subclassing is optional for the
 # default in-process loader (it accepts a plain register(ctx)/class), but it is
@@ -406,6 +407,14 @@ class EchomindMemoryProvider(_MemoryProviderBase):
             pass  # diagnostics are best-effort; never break the agent loop
         return base
 
+    def _injection_gate_cfg(self) -> dict:
+        try:
+            cfg = getattr(self._agent, "cfg", None)
+            gate = cfg.get_section("retrieval").get("injection_gate", {}) if cfg else {}
+            return gate if isinstance(gate, dict) else {}
+        except Exception:
+            return {}
+
     def prefetch(self, query: str, session_id: str) -> str:
         """Automatically called before each conversation turn — Retrieve relevant memories and inject into context
 
@@ -425,8 +434,20 @@ class EchomindMemoryProvider(_MemoryProviderBase):
                 session_id=self._session_id,
                 profile=self._profile,
             )
-            self._last_recall_count = len(result.get("retrieved_memories", []))
-            return self._format_prefetch_context(result)
+            try:
+                decision = decide_injection(result, config=self._injection_gate_cfg())
+                log_injection_gate(decision, client="hermes")
+                if decision.action == "skip":
+                    self._last_recall_count = 0
+                    return ""
+                records = decision.inject_records
+            except Exception:
+                logger.warning("injection gate failed; falling back to legacy prefetch",
+                               exc_info=True)
+                records = result.get("retrieved_memories", [])
+            self._last_recall_count = len(records)
+            return self._format_prefetch_context(
+                {**result, "retrieved_memories": records})
         except Exception as e:
             logger.error(f"prefetch error: {e}")
             return ""

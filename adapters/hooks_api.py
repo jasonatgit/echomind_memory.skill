@@ -29,6 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from core.config_manager import get_config_manager
 from core.context_block import format_memory_block, records_to_items
+from core.injection_gate import decide_injection, log_injection_gate
 from core.privacy import redact_messages, redact_secrets
 from core.storage.sqlite_store import stable_memory_key
 
@@ -364,6 +365,14 @@ def _last_turn_pair(messages: List[Dict[str, str]]) -> List[Dict[str, str]]:
 
 # ── recall / briefing ──────────────────────────────────────────────────────
 
+def _injection_gate_cfg() -> dict:
+    try:
+        gate = get_config_manager().get_section("retrieval").get("injection_gate", {})
+        return gate if isinstance(gate, dict) else {}
+    except Exception:
+        return {}
+
+
 def _recall_block(agent, query: str, user_id: str, profile: str,
                   project: str, session_id: str, client: str) -> (str, int):
     # No query → no recall. Session start uses the dedicated briefing action;
@@ -383,7 +392,17 @@ def _recall_block(agent, query: str, user_id: str, profile: str,
             profile=profile,
             max_results=6,
         )
-        items = records_to_items(result.get("retrieved_memories", []))
+        try:
+            decision = decide_injection(result, config=_injection_gate_cfg())
+            log_injection_gate(decision, client=client)
+            if decision.action == "skip":
+                return "", 0
+            records = decision.inject_records
+        except Exception:
+            logger.warning("injection gate failed; falling back to legacy recall",
+                           exc_info=True)
+            records = result.get("retrieved_memories", [])
+        items = records_to_items(records)
         return format_memory_block(items, max_chars=_max_context_chars()), len(items)
     except Exception as exc:
         logger.warning("hook recall failed (%s): %s", client, exc)

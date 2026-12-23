@@ -76,6 +76,12 @@ retrieval:
   # v1.3: DB-side knowledge retrieval. legacy = safe rollback.
   engine: fts
   evidence_threshold: 0.30
+  # Deterministic injection policy for Hook/Hermes prefetch.
+  # off = legacy inject-all; shadow = log would-skip only; enforce = filter.
+  injection_gate:
+    mode: shadow
+    skip_reasons: [no_match, low_coverage, stale_conflict]
+    gate_sources: [knowledge, experience, research]
   # experience_limit caps the candidate count. experience_min_success_rate_initial
   # is a SWITCH, not a rate: >0.5 drops failed experiences, <=0.5 includes them
   # (and the failed-retry score boost applies). Entries carry only success: bool.

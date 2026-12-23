@@ -160,6 +160,11 @@ FALLBACK_CONFIG = {
         # v1.3: DB-side knowledge retrieval. "legacy" is a safe rollback.
         "engine": "fts",
         "evidence_threshold": 0.30,
+        "injection_gate": {
+            "mode": "shadow",
+            "skip_reasons": ["no_match", "low_coverage", "stale_conflict"],
+            "gate_sources": ["knowledge", "experience", "research"],
+        },
         "research_top_k": 5,
         "context_limit": 2,
         # Deprecated since v1.2.13: unused — experience scoring no longer has
