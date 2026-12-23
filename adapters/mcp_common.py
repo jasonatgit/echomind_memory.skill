@@ -9,6 +9,7 @@ handle_mcp_request from this module.
 import json
 import logging
 import os
+import urllib.parse
 import urllib.request
 import urllib.error
 
@@ -127,6 +128,17 @@ def _safe_bool(value, default: bool = False) -> bool:
     return default
 
 
+def _session_tools_enabled() -> bool:
+    try:
+        from core.config_manager import get_config_manager
+        cfg = get_config_manager().get_section("retrieval").get("session_tools", {}) or {}
+        if not isinstance(cfg, dict):
+            return False
+        return _safe_bool(cfg.get("enabled", False), False)
+    except Exception:
+        return False
+
+
 def _resolve_api_key() -> str:
     """Resolve the API key using the SAME precedence as the HTTP server.
 
@@ -215,7 +227,7 @@ def _api_delete(path):
 # ── Tool & Resource definitions ─────────────────────────
 
 def handle_tools_list():
-    return {"tools": [
+    tools = [
         {
             "name": "echomind_retrieve",
             "description": "Search EchoMind long-term memory for relevant context.",
@@ -362,7 +374,58 @@ def handle_tools_list():
             "description": "Check EchoMind service health and version.",
             "inputSchema": {"type": "object", "properties": {}},
         },
-    ]}
+    ]
+    if _session_tools_enabled():
+        tools.extend([
+            {
+                "name": "echomind_sessions_list",
+                "description": "List read-only session metadata for a user/project/profile scope.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "user_id": {"type": "string", "default": ""},
+                        "project": {"type": "string", "default": "default"},
+                        "profile": {"type": "string", "default": "default"},
+                        "limit": {"type": "integer", "default": 20},
+                        "offset": {"type": "integer", "default": 0},
+                    },
+                    "required": [],
+                },
+            },
+            {
+                "name": "echomind_sessions_search",
+                "description": "Search session transcripts by keyword within a user/project/profile scope.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": {"type": "string"},
+                        "user_id": {"type": "string", "default": ""},
+                        "project": {"type": "string", "default": "default"},
+                        "profile": {"type": "string", "default": "default"},
+                        "limit": {"type": "integer", "default": 10},
+                        "offset": {"type": "integer", "default": 0},
+                    },
+                    "required": ["query"],
+                },
+            },
+            {
+                "name": "echomind_sessions_read",
+                "description": "Read a bounded, paginated slice of one session transcript.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "session_id": {"type": "string"},
+                        "user_id": {"type": "string", "default": ""},
+                        "project": {"type": "string", "default": "default"},
+                        "profile": {"type": "string", "default": "default"},
+                        "offset": {"type": "integer", "default": 0},
+                        "limit": {"type": "integer", "default": 100},
+                    },
+                    "required": ["session_id"],
+                },
+            },
+        ])
+    return {"tools": tools}
 
 
 def handle_resources_list():
@@ -513,6 +576,91 @@ def handle_tool_call(name, arguments, session_id: str = "",
         lines = [f"Found {len(sessions)} session(s):", ""]
         for s in sessions[:limit]:
             lines.append(f"  {s.get('session_id','')}: {str(s.get('compressed_summary',''))[:150]}")
+            lines.append("")
+        return {"content": [{"type": "text", "text": "\n".join(lines)}]}
+
+    elif name in ("echomind_sessions_list", "echomind_sessions_search",
+                  "echomind_sessions_read"):
+        if not _session_tools_enabled():
+            return {"content": [{"type": "text", "text": "Error: session tools are disabled."}]}
+        uid = _default_user_id(arguments)
+        if not uid:
+            return {"content": [{"type": "text", "text": "Error: user_id required."}]}
+        project = _resolve_project(arguments.get("project", "default"))
+        profile = str(arguments.get("profile", "default") or "default")
+        offset = max(0, _safe_int(arguments.get("offset", 0), default=0))
+        if name == "echomind_sessions_list":
+            limit = max(1, min(_safe_int(arguments.get("limit", 20), default=20), 100))
+            params = {"user_id": uid, "project": project, "profile": profile,
+                      "limit": limit, "offset": offset}
+            result = _api_get("/api/memory/sessions?" + urllib.parse.urlencode(params))
+            if "error" in result:
+                return {"content": [{"type": "text", "text": f"Error: {result['error']}"}]}
+            sessions = result.get("results", [])
+            if not sessions:
+                return {"content": [{"type": "text", "text": "No sessions found."}]}
+            lines = [f"Found {len(sessions)} session(s):", ""]
+            for s in sessions:
+                lines.append(
+                    f"  {s.get('session_id','')} "
+                    f"messages={s.get('message_count',0)} "
+                    f"updated={s.get('updated_at','')}")
+                summary = str(s.get("summary_preview") or "")
+                if summary:
+                    lines.append(f"    summary: {summary[:200]}")
+                lines.append("")
+            return {"content": [{"type": "text", "text": "\n".join(lines)}]}
+
+        if name == "echomind_sessions_search":
+            q = str(arguments.get("query", "")).strip()
+            if not q:
+                return {"content": [{"type": "text", "text": "Error: query required."}]}
+            limit = max(1, min(_safe_int(arguments.get("limit", 10), default=10), 50))
+            params = {"q": q, "user_id": uid, "project": project,
+                      "profile": profile, "limit": limit, "offset": offset}
+            result = _api_get("/api/memory/sessions/search?" + urllib.parse.urlencode(params))
+            if "error" in result:
+                return {"content": [{"type": "text", "text": f"Error: {result['error']}"}]}
+            sessions = result.get("results", [])
+            if not sessions:
+                return {"content": [{"type": "text", "text": "No matching sessions."}]}
+            lines = [f"Found {len(sessions)} session(s):", ""]
+            for s in sessions:
+                lines.append(
+                    f"  {s.get('session_id','')} "
+                    f"messages={s.get('message_count',0)} "
+                    f"updated={s.get('updated_at','')}")
+                for sn in (s.get("snippets") or [])[:3]:
+                    lines.append(
+                        f"    [{sn.get('index','?')}] {sn.get('role','')}: "
+                        f"{str(sn.get('content',''))[:200]}")
+                lines.append("")
+            return {"content": [{"type": "text", "text": "\n".join(lines)}]}
+
+        sid = str(arguments.get("session_id", "")).strip()
+        if not sid:
+            return {"content": [{"type": "text", "text": "Error: session_id required."}]}
+        limit = max(1, min(_safe_int(arguments.get("limit", 100), default=100), 200))
+        params = {"user_id": uid, "project": project, "profile": profile,
+                  "limit": limit, "offset": offset}
+        path = (f"/api/memory/sessions/{urllib.request.quote(sid, safe='')}?"
+                + urllib.parse.urlencode(params))
+        result = _api_get(path)
+        if "error" in result:
+            return {"content": [{"type": "text", "text": f"Error: {result['error']}"}]}
+        session = result.get("session")
+        if not session:
+            return {"content": [{"type": "text", "text": "Session not found."}]}
+        lines = [
+            f"Session {session.get('session_id','')} "
+            f"messages={session.get('message_count',0)} "
+            f"offset={session.get('offset',0)} "
+            f"returned={session.get('returned',0)} "
+            f"truncated={bool(session.get('truncated', False))}",
+            "",
+        ]
+        for m in session.get("messages", []):
+            lines.append(f"[{m.get('index','?')}] {m.get('role','')}: {m.get('content','')}")
             lines.append("")
         return {"content": [{"type": "text", "text": "\n".join(lines)}]}
 

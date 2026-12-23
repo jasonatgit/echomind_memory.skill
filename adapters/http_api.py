@@ -542,6 +542,154 @@ def search_sessions(q: str = "", user_id: str = None, project: str = None, limit
         logger.error("search_sessions: %s", e, exc_info=True)
         return JSONResponse(status_code=500, content={"results": [], "error": "Search failed"})
 
+
+def _session_tools_cfg() -> dict:
+    try:
+        cfg = get_config_manager().get_section("retrieval").get("session_tools", {})
+        return cfg if isinstance(cfg, dict) else {}
+    except Exception:
+        return {}
+
+
+def _session_tools_enabled() -> bool:
+    val = _session_tools_cfg().get("enabled", False)
+    if isinstance(val, bool):
+        return val
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1", "yes", "on")
+    return bool(val)
+
+
+def _session_project_scope(project: Optional[str]) -> str:
+    if project:
+        return str(project)
+    try:
+        return str(get_config_manager().get_top_level("default_project", "default") or "default")
+    except Exception:
+        return "default"
+
+
+def _session_cfg_int(key: str, default: int, minimum: int = 1) -> int:
+    try:
+        return max(minimum, int(_session_tools_cfg().get(key, default)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _require_session_tools_enabled():
+    if not _session_tools_enabled():
+        raise HTTPException(status_code=403, detail="Session tools are disabled")
+
+
+@app.get("/api/memory/sessions")
+def api_list_sessions(
+    user_id: str,
+    project: Optional[str] = None,
+    profile: str = "default",
+    limit: Optional[int] = None,
+    offset: int = 0,
+    auth=Depends(verify_api_key),
+):
+    _require_session_tools_enabled()
+    if not str(user_id or "").strip():
+        raise HTTPException(status_code=400, detail="user_id required")
+    if not memory_agent or not memory_agent.is_persistence_enabled():
+        return {"results": [], "count": 0, "message": "Persistence is not enabled"}
+    try:
+        max_limit = _session_cfg_int("max_limit", 100)
+        default_limit = _session_cfg_int("default_limit", 20)
+        limit_v = max(1, min(int(limit) if limit is not None else default_limit, max_limit))
+        offset_v = max(0, int(offset))
+        project_scope = _session_project_scope(project)
+        profile_v = profile or "default"
+        results = memory_agent.list_sessions(
+            user_id, project=project_scope, profile=profile_v,
+            limit=limit_v, offset=offset_v)
+        return {
+            "results": results,
+            "count": len(results),
+            "limit": limit_v,
+            "offset": offset_v,
+            "project": project_scope,
+            "profile": profile_v,
+        }
+    except Exception as e:
+        logger.error("api_list_sessions: %s", e, exc_info=True)
+        return JSONResponse(status_code=500, content={"results": [], "error": "Session list failed"})
+
+
+@app.get("/api/memory/sessions/search")
+def api_search_sessions(
+    q: str = "",
+    user_id: str = "",
+    project: Optional[str] = None,
+    profile: str = "default",
+    limit: int = 10,
+    offset: int = 0,
+    auth=Depends(verify_api_key),
+):
+    _require_session_tools_enabled()
+    if not str(user_id or "").strip():
+        raise HTTPException(status_code=400, detail="user_id required")
+    if not memory_agent or not memory_agent.is_persistence_enabled():
+        return {"results": [], "count": 0, "message": "Persistence is not enabled"}
+    try:
+        max_limit = min(_session_cfg_int("max_limit", 100), 50)
+        limit_v = max(1, min(int(limit), max_limit))
+        offset_v = max(0, int(offset))
+        project_scope = _session_project_scope(project)
+        profile_v = profile or "default"
+        results = memory_agent.search_sessions(
+            q, user_id, project=project_scope, profile=profile_v,
+            limit=limit_v, offset=offset_v)
+        return {
+            "results": results,
+            "count": len(results),
+            "limit": limit_v,
+            "offset": offset_v,
+            "project": project_scope,
+            "profile": profile_v,
+        }
+    except Exception as e:
+        logger.error("api_search_sessions: %s", e, exc_info=True)
+        return JSONResponse(status_code=500, content={"results": [], "error": "Session search failed"})
+
+
+@app.get("/api/memory/sessions/{session_id}")
+def api_read_session(
+    session_id: str,
+    user_id: str,
+    project: Optional[str] = None,
+    profile: str = "default",
+    offset: int = 0,
+    limit: int = 100,
+    auth=Depends(verify_api_key),
+):
+    _require_session_tools_enabled()
+    if not str(user_id or "").strip():
+        raise HTTPException(status_code=400, detail="user_id required")
+    if not memory_agent or not memory_agent.is_persistence_enabled():
+        raise HTTPException(status_code=503, detail="Persistence is not enabled")
+    try:
+        max_messages = _session_cfg_int("max_messages", 100)
+        limit_v = max(1, min(int(limit), max_messages))
+        offset_v = max(0, int(offset))
+        project_scope = _session_project_scope(project)
+        profile_v = profile or "default"
+        result = memory_agent.read_session(
+            session_id, user_id, project=project_scope, profile=profile_v,
+            offset=offset_v, limit=limit_v,
+            max_chars_per_message=_session_cfg_int("max_chars_per_message", 2000, 64),
+            max_total_chars=_session_cfg_int("max_total_chars", 16000, 256))
+        if not result:
+            raise HTTPException(status_code=404, detail="Session not found")
+        return {"session": result}
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error("api_read_session: %s", e, exc_info=True)
+        return JSONResponse(status_code=500, content={"error": "Session read failed"})
+
 @app.post("/api/memory/feedback")
 def api_feedback(req: FeedbackRequest, auth=Depends(verify_api_key)):
     try:

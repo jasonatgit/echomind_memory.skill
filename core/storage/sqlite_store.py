@@ -2451,7 +2451,8 @@ class SqliteStore:
 
     @_require_conn
     def search_transcripts(self, query: str, user_id: str = None,
-                           project: str = None, limit: int = 5) -> List[Dict]:
+                           project: str = None, limit: int = 5,
+                           profile: str = None) -> List[Dict]:
         # v1.3.2 (Phase 0): FTS first, then merge LIKE matches for FTS misses
         # (substrings / tokenization-gap queries) and fall back fully on FTS
         # unavailability. Scope predicates are strict for both paths.
@@ -2460,8 +2461,8 @@ class SqliteStore:
             try:
                 fts_rows = self._search_fts_rows(
                     "transcripts_fts", "session_transcripts", query,
-                    user_id=user_id, project=project, limit=limit,
-                    exact_user=True)
+                    user_id=user_id, project=project, profile=profile,
+                    limit=limit, exact_user=True)
                 for r in fts_rows:
                     r.pop("_fts_rank", None)
             except Exception as exc:
@@ -2479,6 +2480,9 @@ class SqliteStore:
         if project:
             where_parts.append("project=?")
             params.append(project)
+        if profile is not None:
+            where_parts.append("COALESCE(profile, '')=?")
+            params.append(profile)
         w = " WHERE " + " AND ".join(where_parts) + " AND " if where_parts else " WHERE "
         sql = f"SELECT * FROM session_transcripts{w}(messages LIKE ? ESCAPE '\\' OR compressed_summary LIKE ? ESCAPE '\\')"
         params += [f"%{safe_query}%", f"%{safe_query}%"]
@@ -2499,6 +2503,188 @@ class SqliteStore:
             if len(merged) >= limit:
                 break
         return merged[:limit]
+
+    @staticmethod
+    def _transcript_text(content) -> str:
+        if isinstance(content, str):
+            return content
+        if content is None:
+            return ""
+        try:
+            return json.dumps(content, ensure_ascii=False)
+        except Exception:
+            return str(content)
+
+    @staticmethod
+    def _transcript_snippets(messages: List, query: str = "",
+                             max_snippets: int = 3,
+                             snippet_chars: int = 200) -> List[Dict[str, str]]:
+        q = str(query or "").strip().casefold()
+        terms = [t for t in q.split() if t]
+        snippets: List[Dict[str, str]] = []
+        for idx, msg in enumerate(messages):
+            if not isinstance(msg, dict):
+                continue
+            content = SqliteStore._transcript_text(msg.get("content", ""))
+            lower = content.casefold()
+            matched = bool(q and (q in lower or any(t in lower for t in terms)))
+            if not matched:
+                continue
+            pos = lower.find(q) if q and q in lower else 0
+            start = max(0, pos - max(0, snippet_chars // 3))
+            text = content[start:start + snippet_chars]
+            snippets.append({
+                "index": idx,
+                "role": str(msg.get("role", "")),
+                "content": text,
+            })
+            if len(snippets) >= max_snippets:
+                break
+        return snippets
+
+    @staticmethod
+    def _transcript_session_meta(row: Dict, query: str = "") -> Dict:
+        row = dict(row)
+        raw_messages = row.pop("messages", None)
+        messages = _safe_json_loads(raw_messages, [])
+        if not isinstance(messages, list):
+            messages = []
+        summary = row.pop("compressed_summary", "") or ""
+        decisions = _safe_json_loads(row.pop("key_decisions", None), [])
+        if not isinstance(decisions, list):
+            decisions = []
+        row.update({
+            "message_count": len(messages),
+            "has_summary": bool(str(summary).strip()),
+            "summary_preview": str(summary)[:300],
+            "key_decisions_count": len(decisions),
+        })
+        if query:
+            row["snippets"] = SqliteStore._transcript_snippets(messages, query)
+        return row
+
+    @_require_conn
+    def list_sessions(self, user_id: str, project: str = None,
+                      profile: str = None, limit: int = 20,
+                      offset: int = 0) -> List[Dict]:
+        if not user_id:
+            return []
+        limit = max(1, min(int(limit), 100))
+        offset = max(0, int(offset))
+        where_parts = ["user_id=?"]
+        params: List[Any] = [user_id]
+        if project is not None:
+            where_parts.append("COALESCE(project, '')=?")
+            params.append(project)
+        if profile is not None:
+            where_parts.append("COALESCE(profile, '')=?")
+            params.append(profile)
+        sql = (
+            "SELECT session_id, user_id, project, profile, messages, "
+            "compressed_summary, key_decisions, created_at, updated_at, "
+            "origin_platform, origin_client FROM session_transcripts "
+            f"WHERE {' AND '.join(where_parts)} "
+            "ORDER BY updated_at DESC, session_id DESC LIMIT ? OFFSET ?"
+        )
+        params.extend([limit, offset])
+        with self._lock:
+            rows = self._conn.execute(sql, tuple(params)).fetchall()
+        return [self._transcript_session_meta(dict(r)) for r in rows]
+
+    @_require_conn
+    def read_session(self, session_id: str, user_id: str,
+                     project: str = None, profile: str = None,
+                     offset: int = 0, limit: int = 100,
+                     max_chars_per_message: int = 2000,
+                     max_total_chars: int = 16000) -> Optional[Dict]:
+        if not session_id or not user_id:
+            return None
+        limit = max(1, min(int(limit), 200))
+        offset = max(0, int(offset))
+        max_chars_per_message = max(64, min(int(max_chars_per_message), 10000))
+        max_total_chars = max(256, min(int(max_total_chars), 100000))
+        where_parts = ["session_id=?", "user_id=?"]
+        params: List[Any] = [session_id, user_id]
+        if project is not None:
+            where_parts.append("COALESCE(project, '')=?")
+            params.append(project)
+        if profile is not None:
+            where_parts.append("COALESCE(profile, '')=?")
+            params.append(profile)
+        sql = (
+            "SELECT session_id, user_id, project, profile, messages, "
+            "compressed_summary, key_decisions, created_at, updated_at, "
+            "origin_platform, origin_client FROM session_transcripts "
+            f"WHERE {' AND '.join(where_parts)}"
+        )
+        with self._lock:
+            row = self._conn.execute(sql, tuple(params)).fetchone()
+        if row is None:
+            return None
+        row = dict(row)
+        messages = _safe_json_loads(row.pop("messages", None), [])
+        if not isinstance(messages, list):
+            messages = []
+        summary = row.pop("compressed_summary", "") or ""
+        decisions = _safe_json_loads(row.pop("key_decisions", None), [])
+        if not isinstance(decisions, list):
+            decisions = []
+        page = messages[offset:offset + limit]
+        out_messages: List[Dict[str, Any]] = []
+        total_chars = 0
+        truncated = False
+        for rel_idx, msg in enumerate(page):
+            if not isinstance(msg, dict):
+                continue
+            content = self._transcript_text(msg.get("content", ""))
+            content_truncated = False
+            if len(content) > max_chars_per_message:
+                content = content[:max_chars_per_message]
+                content_truncated = True
+            remaining = max_total_chars - total_chars
+            if remaining <= 0:
+                truncated = True
+                break
+            if len(content) > remaining:
+                content = content[:remaining]
+                content_truncated = True
+            if content_truncated:
+                truncated = True
+            out_messages.append({
+                "index": offset + rel_idx,
+                "role": str(msg.get("role", "")),
+                "content": content,
+                "truncated": content_truncated,
+            })
+            total_chars += len(content)
+        if offset + len(out_messages) < len(messages):
+            truncated = True
+        row.update({
+            "message_count": len(messages),
+            "offset": offset,
+            "returned": len(out_messages),
+            "messages": out_messages,
+            "truncated": truncated,
+            "has_summary": bool(str(summary).strip()),
+            "summary_preview": str(summary)[:300],
+            "key_decisions_count": len(decisions),
+        })
+        return row
+
+    @_require_conn
+    def search_sessions(self, query: str, user_id: str,
+                        project: str = None, profile: str = None,
+                        limit: int = 10, offset: int = 0) -> List[Dict]:
+        if not query or not user_id:
+            return []
+        limit = max(1, min(int(limit), 50))
+        offset = max(0, int(offset))
+        rows = self.search_transcripts(
+            query, user_id=user_id, project=project, profile=profile,
+            limit=limit + offset)
+        rows = rows[offset:offset + limit]
+        return [self._transcript_session_meta(dict(r), query=query)
+                for r in rows]
 
     # ── Reflection ───────────────────────────────────────
 

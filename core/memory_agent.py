@@ -1880,10 +1880,42 @@ class MainMemoryAgent:
             pass
 
     def search_transcripts(self, query: str, user_id: str = None,
-                           project: str = None, limit: int = 5):
+                           project: str = None, limit: int = 5,
+                           profile: str = None):
         if not self._persistence_enabled:
             return []
-        return self.db.search_transcripts(query, user_id, project, limit)
+        return self.db.search_transcripts(query, user_id, project, limit, profile)
+
+    def list_sessions(self, user_id: str, project: str = None,
+                      profile: str = None, limit: int = 20,
+                      offset: int = 0):
+        if not self._persistence_enabled or not user_id:
+            return []
+        return self.db.list_sessions(
+            user_id, project=project, profile=profile,
+            limit=limit, offset=offset)
+
+    def read_session(self, session_id: str, user_id: str,
+                     project: str = None, profile: str = None,
+                     offset: int = 0, limit: int = 100,
+                     max_chars_per_message: int = 2000,
+                     max_total_chars: int = 16000):
+        if not self._persistence_enabled or not session_id or not user_id:
+            return None
+        return self.db.read_session(
+            session_id, user_id, project=project, profile=profile,
+            offset=offset, limit=limit,
+            max_chars_per_message=max_chars_per_message,
+            max_total_chars=max_total_chars)
+
+    def search_sessions(self, query: str, user_id: str, project: str = None,
+                        profile: str = None, limit: int = 10,
+                        offset: int = 0):
+        if not self._persistence_enabled or not query or not user_id:
+            return []
+        return self.db.search_sessions(
+            query, user_id, project=project, profile=profile,
+            limit=limit, offset=offset)
 
     @staticmethod
     def _resolve_epistemic(source: str) -> str:

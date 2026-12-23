@@ -105,6 +105,14 @@ retrieval:
   # v1.3.2 (Phase 0): extend DB-side FTS beyond knowledge_memory.
   fts_all_tables: true
   fts_trigram_enabled: true
+  # Phase 0 read-only session tools (MCP/HTTP). Default OFF.
+  session_tools:
+    enabled: false
+    default_limit: 20
+    max_limit: 100
+    max_messages: 100
+    max_chars_per_message: 2000
+    max_total_chars: 16000
   # LLM semantic domain fallback on the retrieve path (v1.2.15): default OFF.
   # When off, domain detection uses keyword matching only and falls back to the
   # configured default domain — a sync LLM call here previously blocked a

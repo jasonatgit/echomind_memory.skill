@@ -181,6 +181,14 @@ FALLBACK_CONFIG = {
         # v1.3.2 (Phase 0): extend DB-side FTS beyond knowledge_memory.
         "fts_all_tables": True,
         "fts_trigram_enabled": True,
+        "session_tools": {
+            "enabled": False,
+            "default_limit": 20,
+            "max_limit": 100,
+            "max_messages": 100,
+            "max_chars_per_message": 2000,
+            "max_total_chars": 16000,
+        },
     },
     "storage": {
         # v1.2.22: startup mirror limit and knowledge content cap. The legacy
