@@ -87,9 +87,9 @@ def test_memory_briefing_includes_sources(memory_agent):
     assert any("multi-stage" in i["content"] for i in items)
 
 
-def test_project_mapping_uses_cwd_basename():
+def test_project_mapping_uses_cwd_path():
     from adapters.hooks_api import _resolve_project
-    assert _resolve_project({"cwd": "/home/jason/projects/myproj"}) == "myproj"
+    assert _resolve_project({"cwd": "/home/jason/projects/myproj"}) == "/home/jason/projects/myproj"
     assert _resolve_project({"project": "explicit"}) == "explicit"
 
 

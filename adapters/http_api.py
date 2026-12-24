@@ -23,7 +23,7 @@ import uvicorn
 from core.memory_agent import MainMemoryAgent
 from core._reflective_version import get_echomind_version
 from core.config_manager import expand_env_value, get_config_manager, is_env_reference
-from core.provenance import normalize_origin_client
+from core.provenance import normalize_origin_client, resolve_project_reference
 from core.models.context import ContextMessage
 from core.storage.schema import LATEST_SCHEMA_VERSION, REQUIRED_TABLES
 
@@ -470,7 +470,8 @@ def api_retrieve(req: RetrieveRequest, auth=Depends(verify_api_key)):
     try:
         result = memory_agent.retrieve_for_task(
             req.query, req.user_id, req.task_id,
-            platform=req.platform or "http", project=req.project,
+            platform=req.platform or "http",
+            project=_resolve_http_project(req.project),
             session_id=req.session_id, profile=req.profile,
             max_results=req.max_results,
             tags=req.tags, tags_match_all=req.tags_match_all,
@@ -518,7 +519,7 @@ def api_store(req: StoreRequest, auth=Depends(verify_api_key)):
             req.user_id, req.task_id, ctx,
             req.task_status, req.success, req.experience_summary,
             platform=req.platform or "http", title=req.title,
-            project=req.project or "default",
+            project=_resolve_http_project(req.project),
             session_id=req.session_id or "",
             correction=req.correction,
             profile=req.profile,
@@ -536,7 +537,8 @@ def search_sessions(q: str = "", user_id: str = None, project: str = None, limit
     if not memory_agent or not memory_agent.is_persistence_enabled():
         return {"results": [], "message": "Persistence is not enabled"}
     try:
-        results = memory_agent.db.search_transcripts(q, user_id, project, limit)
+        results = memory_agent.db.search_transcripts(
+            q, user_id, _resolve_optional_http_project(project), limit)
         return {"results": results, "count": len(results)}
     except Exception as e:
         logger.error("search_sessions: %s", e, exc_info=True)
@@ -560,13 +562,37 @@ def _session_tools_enabled() -> bool:
     return bool(val)
 
 
-def _session_project_scope(project: Optional[str]) -> str:
-    if project:
-        return str(project)
+def _project_aliases() -> dict:
+    try:
+        return get_config_manager().get_project_aliases()
+    except Exception:
+        return {}
+
+
+def _default_project_scope() -> str:
     try:
         return str(get_config_manager().get_top_level("default_project", "default") or "default")
     except Exception:
         return "default"
+
+
+def _resolve_http_project(project: Optional[str]) -> str:
+    return resolve_project_reference(
+        project or _default_project_scope(),
+        aliases=_project_aliases(),
+        default="default",
+    )
+
+
+def _resolve_optional_http_project(project: Optional[str]):
+    if project is None or not str(project).strip():
+        return None
+    return resolve_project_reference(
+        project, aliases=_project_aliases(), default="default")
+
+
+def _session_project_scope(project: Optional[str]) -> str:
+    return _resolve_http_project(project)
 
 
 def _session_cfg_int(key: str, default: int, minimum: int = 1) -> int:
@@ -930,7 +956,7 @@ def api_query_memory(req: QueryRequest, auth=Depends(verify_api_key)):
     try:
         results = memory_agent.query_memory(
             memory_type=req.memory_type, user_id=req.user_id,
-            profile=req.profile, project=req.project,
+            profile=req.profile, project=_resolve_optional_http_project(req.project),
             tags=req.tags, tags_match_all=req.tags_match_all,
             origin_platform=req.origin_platform,
             origin_client=req.origin_client,

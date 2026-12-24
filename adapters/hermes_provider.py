@@ -24,7 +24,9 @@ if _pkg_dir not in sys.path:
     sys.path.insert(0, _pkg_dir)
 
 from core.memory_agent import MainMemoryAgent
+from core.config_manager import get_config_manager
 from core.injection_gate import decide_injection, log_injection_gate
+from core.provenance import resolve_project_reference
 
 # Hermes v0.23.1 memory-provider contract. Subclassing is optional for the
 # default in-process loader (it accepts a plain register(ctx)/class), but it is
@@ -43,6 +45,13 @@ except Exception:  # pragma: no cover
     _spawn_context_thread = None  # type: ignore
 
 logger = logging.getLogger("EchomindProvider")
+
+
+def _project_aliases() -> dict:
+    try:
+        return get_config_manager().get_project_aliases()
+    except Exception:
+        return {}
 
 PLATFORM = "hermes"
 
@@ -244,12 +253,16 @@ class EchomindMemoryProvider(_MemoryProviderBase):
         # "hermes") or "default". This lets Hermes share memory with DSH/Zcode by
         # project instead of writing everything under a fixed "hermes" project.
         explicit_project = kwargs.get("project", "")
+        aliases = _project_aliases()
         if explicit_project and explicit_project != "default":
-            self._project_id = explicit_project
+            self._project_id = resolve_project_reference(
+                explicit_project, aliases=aliases, default="default")
         elif self._agent_workspace and self._agent_workspace != "default" and self._agent_workspace != "hermes":
-            self._project_id = self._agent_workspace
+            self._project_id = resolve_project_reference(
+                self._agent_workspace, aliases=aliases, default="default")
         else:
-            self._project_id = "default"
+            self._project_id = resolve_project_reference(
+                "default", aliases=aliases, default="default")
         # v0.23.1 gateway identities: keep them as provenance only (never use
         # them to rebind the profile/tenant). Absent keys are simply omitted.
         self._identity_extra = {

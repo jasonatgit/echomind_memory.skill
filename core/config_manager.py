@@ -117,6 +117,9 @@ FALLBACK_CONFIG = {
     # not receive an explicit user_id, memories are scoped to this user
     # instead of a per-session id or the shared "cli".
     "default_user": "default",
+    "project_scope": {
+        "aliases": {},
+    },
     "rl": {
         "initial_weights": {
             "relevance": [0.30, 0.50],
@@ -469,6 +472,21 @@ class ConfigManager:
         if fb_val is not None:
             return fb_val
         return default
+
+    def get_project_aliases(self) -> Dict[str, str]:
+        """Return optional local project alias → canonical-path mapping."""
+        try:
+            section = self.get_section("project_scope")
+            aliases = section.get("aliases", {})
+            if not isinstance(aliases, dict):
+                return {}
+            return {
+                str(k).strip(): str(v).strip()
+                for k, v in aliases.items()
+                if str(k).strip() and str(v or "").strip()
+            }
+        except Exception:
+            return {}
 
     def get_section(self, section: str) -> dict:
         base = copy.deepcopy(FALLBACK_CONFIG.get(section, {}))

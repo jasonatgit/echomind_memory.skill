@@ -14,6 +14,7 @@ import urllib.request
 import urllib.error
 
 from core._reflective_version import ECHOMIND_VERSION
+from core.provenance import resolve_project_reference
 
 logger = logging.getLogger("McpCommon")
 
@@ -69,6 +70,14 @@ def _default_user_id(arguments: dict) -> str:
         return "cli"
 
 
+def _project_aliases() -> dict:
+    try:
+        from core.config_manager import get_config_manager
+        return get_config_manager().get_project_aliases()
+    except Exception:
+        return {}
+
+
 def _resolve_project(explicit: str) -> str:
     """Resolve a non-default project scope for MCP traffic.
 
@@ -79,16 +88,15 @@ def _resolve_project(explicit: str) -> str:
     the memory lands in the shared "default" namespace and cross-agent leakage
     returns. "default" is only used when nothing else is configured.
     """
+    aliases = _project_aliases()
     if explicit and explicit != "default":
-        return explicit
+        return resolve_project_reference(explicit, aliases=aliases)
     try:
         from core.config_manager import get_config_manager
         cfg = get_config_manager().get_top_level("default_project", "default")
-        if cfg and cfg != "default":
-            return cfg
     except Exception:
-        pass
-    return explicit or "default"
+        cfg = "default"
+    return resolve_project_reference(cfg or "default", aliases=aliases, default="default")
 
 
 def _safe_int(value, default: int = 0) -> int:
@@ -707,11 +715,14 @@ def handle_tool_call(name, arguments, session_id: str = "",
                 f"Prompt: {result.get('prompt', '')[:200]}... (use with llm_response to commit)"}]}
 
     elif name == "echomind_query":
+        raw_project = arguments.get("project")
+        project = (resolve_project_reference(raw_project, aliases=_project_aliases())
+                   if raw_project else None)
         payload = {
             "user_id": _default_user_id(arguments),
             "profile": arguments.get("profile", "default"),
             "memory_type": arguments.get("memory_type", "all"),
-            "project": arguments.get("project") or None,
+            "project": project,
             "tags": arguments.get("tags", []),
             "tags_match_all": bool(arguments.get("tags_match_all", False)),
             "origin_platform": arguments.get("origin_platform") or None,

@@ -22,6 +22,11 @@ llm:
   circuit_fail_threshold: 5
   circuit_cooldown_s: 30.0
 
+# Optional local project aliases -> canonical project path.
+# Keep machine-specific mappings in your local config file.
+project_scope:
+  aliases: {}
+
 # ── Server ──
 server:
   host: "127.0.0.1"

@@ -31,6 +31,7 @@ from core.config_manager import get_config_manager
 from core.context_block import format_memory_block, records_to_items
 from core.injection_gate import decide_injection, log_injection_gate
 from core.privacy import redact_messages, redact_secrets
+from core.provenance import resolve_project_reference
 from core.storage.sqlite_store import stable_memory_key
 
 logger = logging.getLogger("EchoMind.Hooks")
@@ -92,22 +93,30 @@ def _resolve_profile(payload: Dict[str, Any]) -> str:
                or "default")[:64]
 
 
+def _project_aliases() -> Dict[str, str]:
+    try:
+        return get_config_manager().get_project_aliases()
+    except Exception:
+        return {}
+
+
 def _resolve_project(payload: Dict[str, Any]) -> str:
+    aliases = _project_aliases()
     explicit = str(payload.get("project") or "").strip()
     if explicit:
-        return explicit[:64]
+        return resolve_project_reference(explicit, aliases=aliases)
     configured = str(_hook_cfg("project", "") or "").strip()
     if configured:
-        return configured[:64]
+        return resolve_project_reference(configured, aliases=aliases)
     env_project = os.environ.get("ECHOMIND_HOOK_PROJECT", "").strip()
     if env_project:
-        return env_project[:64]
+        return resolve_project_reference(env_project, aliases=aliases)
     cwd = str(payload.get("cwd") or payload.get("directory") or "").strip()
     if cwd:
-        base = os.path.basename(cwd.rstrip("/\\"))
-        if base:
-            return base[:64]
-    return _default_project()[:64]
+        resolved = resolve_project_reference(cwd, aliases=aliases)
+        if resolved:
+            return resolved
+    return resolve_project_reference(_default_project(), aliases=aliases, default="default")
 
 
 def _session_id(payload: Dict[str, Any], fallback: str) -> str:

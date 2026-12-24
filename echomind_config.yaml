@@ -13,6 +13,11 @@ default_project: "default"
 # user_id scope memories to this user (instead of per-session id or "cli").
 default_user: "default"
 
+# Optional local project aliases -> canonical project path.
+# Keep machine-specific mappings in ~/.echomind/echomind_config*.yaml.
+project_scope:
+  aliases: {}
+
 # Database path. Honoured by MainMemoryAgent since v1.2.20 (an explicit
 # constructor db_path still wins). pragmas are applied on connect() after the
 # built-in defaults; malformed entries are ignored.

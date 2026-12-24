@@ -15,8 +15,9 @@
 #     known clients are lower-cased to their canonical form, unknown values are
 #     preserved verbatim (after stripping) so bespoke clients stay identifiable.
 
+import posixpath
 from datetime import datetime, timezone
-from typing import Any, Dict, Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # ── Vocabularies ─────────────────────────────────────────
 
@@ -156,6 +157,154 @@ def normalize_origin_platform(raw: Optional[str], default: str = "") -> str:
     return value.casefold()
 
 
+def _looks_like_project_path(value: str) -> bool:
+    raw = str(value or "").strip()
+    if not raw:
+        return False
+    return "/" in raw.replace("\\", "/")
+
+
+def normalize_project_path(value: str) -> str:
+    """Normalize a project path without touching the filesystem."""
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    raw = raw.replace("\\", "/")
+    normalized = posixpath.normpath(raw)
+    if normalized in ("", "."):
+        return ""
+    return normalized
+
+
+def _parse_alias_path(value: str) -> Optional[Tuple[str, str, str]]:
+    raw = str(value or "").strip()
+    if not raw or not raw.endswith(")") or "(" not in raw:
+        return None
+    open_idx = raw.find("(")
+    alias = raw[:open_idx].strip()
+    path_raw = raw[open_idx + 1:-1].strip()
+    if not alias or not path_raw:
+        return None
+    if any(ch in alias for ch in "()") or any(ch.isspace() for ch in alias):
+        return None
+    if not _looks_like_project_path(path_raw):
+        return None
+    path_norm = normalize_project_path(path_raw)
+    if not path_norm:
+        return None
+    return alias, path_norm, path_raw
+
+
+def _normalize_alias_target(value: Any) -> str:
+    raw = str(value or "").strip()
+    if not raw:
+        return ""
+    parsed = _parse_alias_path(raw)
+    if parsed:
+        return parsed[1]
+    if _looks_like_project_path(raw):
+        return normalize_project_path(raw) or raw
+    return raw
+
+
+def _lookup_project_alias(raw: str, aliases: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(aliases, dict) or not raw:
+        return None
+    candidates = [raw]
+    if _looks_like_project_path(raw):
+        normalized = normalize_project_path(raw)
+        if normalized and normalized not in candidates:
+            candidates.append(normalized)
+    candidate_cf = {c.casefold() for c in candidates if c}
+    for key, target in aliases.items():
+        key_s = str(key or "").strip()
+        if not key_s:
+            continue
+        key_candidates = [key_s]
+        if _looks_like_project_path(key_s):
+            normalized_key = normalize_project_path(key_s)
+            if normalized_key and normalized_key not in key_candidates:
+                key_candidates.append(normalized_key)
+        if any(k in candidates or k.casefold() in candidate_cf
+               for k in key_candidates):
+            mapped = _normalize_alias_target(target)
+            if mapped:
+                return mapped
+    return None
+
+
+def resolve_project_reference(
+    value: Any,
+    *,
+    aliases: Optional[Dict[str, Any]] = None,
+    default: str = "default",
+) -> str:
+    """Resolve project input to the canonical stored/query value.
+
+    Supported inputs: alias(path), normalized full/relative paths, optional
+    local alias mappings, or plain logical names (kept verbatim).
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        raw = str(default or "default").strip() or "default"
+    parsed = _parse_alias_path(raw)
+    if parsed:
+        alias, path_norm, path_raw = parsed
+        mapped = (_lookup_project_alias(path_raw, aliases)
+                  or _lookup_project_alias(path_norm, aliases))
+        return mapped or path_norm
+    mapped = _lookup_project_alias(raw, aliases)
+    if mapped:
+        return mapped
+    if _looks_like_project_path(raw):
+        return normalize_project_path(raw) or raw
+    return raw
+
+
+def parse_project_reference(value: Any) -> Tuple[str, str]:
+    """Return (canonical_value, display_alias) for a project reference."""
+    raw = str(value or "").strip()
+    if not raw:
+        return "default", "default"
+    parsed = _parse_alias_path(raw)
+    if parsed:
+        alias, path_norm, _path_raw = parsed
+        return path_norm, alias
+    if _looks_like_project_path(raw):
+        canonical = normalize_project_path(raw) or raw
+        return canonical, project_display_name(canonical)
+    return raw, raw
+
+
+def project_display_name(
+    value: Any,
+    *,
+    aliases: Optional[Dict[str, Any]] = None,
+) -> str:
+    """Return a short display label for a canonical project value."""
+    raw = str(value or "").strip()
+    if not raw:
+        return "default"
+    parsed = _parse_alias_path(raw)
+    if parsed:
+        return parsed[0]
+    canonical = normalize_project_path(raw) if _looks_like_project_path(raw) else raw
+    if isinstance(aliases, dict):
+        candidates: List[str] = []
+        for key, target in aliases.items():
+            target_canon = _normalize_alias_target(target)
+            if target_canon == canonical:
+                key_s = str(key or "").strip()
+                if key_s and not _looks_like_project_path(key_s):
+                    candidates.append(key_s)
+        if candidates:
+            return sorted(candidates, key=lambda s: (len(s), s.casefold()))[0]
+    if _looks_like_project_path(canonical):
+        base = canonical.rstrip("/").rsplit("/", 1)[-1]
+        return base or canonical
+    return canonical
+
+
 def build_envelope(origin_platform: Optional[str] = None,
                    origin_client: Optional[str] = None,
                    project: Optional[str] = None,
@@ -252,7 +401,7 @@ def format_origin_line(envelope: Optional[Dict[str, Any]],
     env = envelope if isinstance(envelope, dict) else {}
     platform = str(env.get("origin_platform") or "").strip()
     client = str(env.get("origin_client") or "").strip()
-    project = str(env.get("project") or "").strip()
+    project = project_display_name(env.get("project") or "")
     tags = normalize_tags(env.get("tags"))
     date = str(created_at or env.get("captured_at") or "").strip()[:10]
 
