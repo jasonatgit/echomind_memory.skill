@@ -1,18 +1,19 @@
 # EchoMind 更新日志
 
-## Unreleased — Project Scope 规范化（D-lite）
+## v1.3.4 — Phase 0 会话工具与 Project Scope 规范化 (2026-12-24)
 
-无 schema 迁移。测试 **385 passed**。
+补丁版本。无 schema 迁移（`user_version` 保持 15）。测试 **377 → 385 passed**。
 
 ### 改动
 
 | 领域 | 改动 |
 |------|------|
+| **Phase 0 会话工具** | 新增受开关控制的只读 `echomind_sessions_list` / `echomind_sessions_search` / `echomind_sessions_read` MCP 工具与 HTTP 端点，读取 `session_transcripts`；默认 `retrieval.session_tools.enabled: false`；按 user/project/profile 作用域过滤，支持分页/截断，并新增离线评测脚本 `scripts/phase0_session_eval.py`。 |
 | **Project resolver** | `core.provenance` 新增路径规范化、`alias(path)` 解析、可选本地 `project_scope.aliases` 映射与短名展示。路径类输入保留规范化完整路径作为 canonical；不再做静默 64 字符截断。 |
 | **入口统一** | Hook、MCP、HTTP（`retrieve`/`store`/`query`/session tools/search-sessions）与 Hermes 统一走共享 resolver。MCP `echomind_query` 与 HTTP `QueryRequest.project=None` 仍保持“不按 project 过滤”。 |
 | **配置** | 新增可选 `project_scope.aliases` 映射（仓库内为空模板；机器相关映射仅放本地配置）。 |
 | **迁移工具** | 新增 `scripts/canonicalize_projects.py`：默认 dry-run；`--apply` 先备份 DB，更新 7 张表的映射 project 值，同步 metadata/envelope，并重建 FTS 索引。 |
-| **测试** | 新增 resolver/入口/迁移测试；`385 passed`。 |
+| **测试** | 新增会话工具、resolver、入口与迁移测试；`385 passed`。 |
 
 ---
 

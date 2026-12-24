@@ -3,7 +3,7 @@
 
 __all__ = ["get_echomind_version"]
 
-ECHOMIND_VERSION = "1.3.3"
+ECHOMIND_VERSION = "1.3.4"
 
 
 def get_echomind_version() -> str:

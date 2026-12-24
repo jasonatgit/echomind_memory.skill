@@ -1,4 +1,4 @@
-# install.ps1 — EchoMind v1.3.0 Windows one-click install (with auto-start)
+# install.ps1 — EchoMind v1.3.4 Windows one-click install (with auto-start)
 $ErrorActionPreference = "Stop"
 $SKILL_DIR = $PSScriptRoot
 
@@ -19,7 +19,7 @@ if ($env:ECHOMIND_HOME) {
     $CONFIG_DIR = "$env:USERPROFILE\.echomind"
 }
 
-Write-Host "=== EchoMind v1.3.0 Windows Install ==="
+Write-Host "=== EchoMind v1.3.4 Windows Install ==="
 Write-Host "  Hermes home: $HERMES_DIR"
 
 # 1. Install to Hermes

@@ -1,18 +1,19 @@
 # EchoMind Changelog
 
-## Unreleased — Project Scope Canonicalization (D-lite)
+## v1.3.4 — Phase 0 Session Tools & Project Scope Canonicalization (2026-12-24)
 
-No schema migration. Tests **385 passed**.
+Patch release. No schema migration (`user_version` stays 15). Tests **377 → 385 passed**.
 
 ### Changes
 
 | Area | Change |
 |------|--------|
+| **Phase 0 session tools** | Added gated read-only `echomind_sessions_list` / `echomind_sessions_search` / `echomind_sessions_read` MCP tools and HTTP endpoints over `session_transcripts`; default `retrieval.session_tools.enabled: false`; user/project/profile scoped with pagination, truncation, and offline evaluation script `scripts/phase0_session_eval.py`. |
 | **Project resolver** | `core.provenance` now normalizes project paths, parses `alias(path)` input, resolves optional local `project_scope.aliases`, and provides short display names. Path-like inputs keep a normalized full-path canonical value; no silent 64-char truncation. |
 | **Entrypoints** | Hook, MCP, HTTP (`retrieve`/`store`/`query`/session tools/search-sessions) and Hermes now use the shared resolver. MCP `echomind_query` and HTTP `QueryRequest.project=None` still mean "do not filter by project". |
 | **Config** | Added optional `project_scope.aliases` mapping (empty template in repo; machine-specific mappings stay in local config). |
 | **Migration tool** | Added `scripts/canonicalize_projects.py`: dry-run by default; `--apply` backs up the DB, updates mapped project values across seven tables, syncs metadata/envelopes, and rebuilds FTS indexes. |
-| **Tests** | Added resolver/entrypoint/migration tests; `385 passed`. |
+| **Tests** | Added session-tool, resolver, entrypoint, and migration tests; `385 passed`. |
 
 ---
 
